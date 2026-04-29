@@ -6,4 +6,4 @@ models/
 .env*
 logs/
 __pycache__/
-.DS_Store
+test_modelos.py
