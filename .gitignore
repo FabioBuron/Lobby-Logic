@@ -1,0 +1,9 @@
+venv/
+models/
+*.db
+*.db-wal
+*.db-shm
+.env*
+logs/
+__pycache__/
+.DS_Store
