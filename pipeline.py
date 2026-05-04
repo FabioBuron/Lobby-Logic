@@ -1,0 +1,847 @@
+"""
+pipeline.py — Pipeline central de procesamiento
+================================================
+Consume las tres colas Redis (discord:messages, steam:messages, reddit:messages),
+ejecuta las 7 fases de la arquitectura y escribe resultados a Convex.
+
+Fases:
+  0 — Ingesta y deserialización
+  1 — Firewall heurístico
+  2 — Reconstrucción de contexto
+  3 — Late Chunking con Gemma-300m ONNX
+  4 — Caché semántica con Qdrant
+  5 — Clasificación multi-label con mmBERT
+  6 — Batching transaccional a Convex
+  7 — Evaluación de alertas (best-effort, tras confirmación de Convex)
+
+Variables de entorno (.env.pipeline):
+  REDIS_URL                 redis://localhost:6379
+  REDIS_QUEUES              discord:messages,steam:messages,reddit:messages
+  REDIS_BLPOP_TIMEOUT       5
+  GEMMA_ONNX_PATH           /home/ubuntu/lobby-logic/models/gemma_onnx
+  MMBERT_PATH               /home/ubuntu/lobby-logic/models/mmbert
+  SPACY_MODEL               en_core_web_sm
+  QDRANT_URL                http://localhost:6333
+  QDRANT_COLLECTION         chunks
+  QDRANT_SCORE_THRESHOLD    0.95
+  CONVEX_URL                https://TU_DEPLOYMENT.convex.cloud
+  CONVEX_DEPLOY_KEY         TU_DEPLOY_KEY
+  BATCH_SIZE                20
+  LOW_CONFIDENCE_THRESHOLD  0.6
+  THRESHOLD_BUG             0.64
+  THRESHOLD_BALANCE         0.47
+  THRESHOLD_CRITICISM       0.56
+  THRESHOLD_SUGGESTION      0.51
+  THRESHOLD_APPRECIATION    0.74
+  THRESHOLD_PERFORMANCE     0.67
+  THRESHOLD_JUNK            0.79
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import signal
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import redis
+import spacy
+import torch
+from dotenv import load_dotenv
+from optimum.onnxruntime import ORTModelForFeatureExtraction
+from qdrant_client import QdrantClient
+from qdrant_client.models import PointStruct
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Configuración de logging
+# ─────────────────────────────────────────────────────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    stream=sys.stdout,
+)
+logger = logging.getLogger("pipeline")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Carga de variables de entorno
+# ─────────────────────────────────────────────────────────────────────────────
+
+load_dotenv(os.getenv("ENV_FILE", ".env.pipeline"))
+
+REDIS_URL               = os.getenv("REDIS_URL", "redis://localhost:6379")
+REDIS_QUEUES_RAW        = os.getenv("REDIS_QUEUES", "discord:messages,steam:messages,reddit:messages")
+REDIS_QUEUES            = [q.strip() for q in REDIS_QUEUES_RAW.split(",")]
+REDIS_BLPOP_TIMEOUT     = int(os.getenv("REDIS_BLPOP_TIMEOUT", "5"))
+
+GEMMA_ONNX_PATH         = os.getenv("GEMMA_ONNX_PATH", "./models/gemma_onnx")
+MMBERT_PATH             = os.getenv("MMBERT_PATH", "./models/mmbert")
+SPACY_MODEL             = os.getenv("SPACY_MODEL", "xx_sent_ud_sm")
+# xx_sent_ud_sm = modelo multilingual de spaCy — cubre español e inglés
+# El sistema procesa mensajes en ambos idiomas (Steam EN, Discord/Reddit ES+EN)
+# en_core_web_sm solo cubre inglés — incorrecto para este sistema
+
+QDRANT_URL              = os.getenv("QDRANT_URL", "http://localhost:6333")
+QDRANT_COLLECTION       = os.getenv("QDRANT_COLLECTION", "chunks")
+QDRANT_SCORE_THRESHOLD  = float(os.getenv("QDRANT_SCORE_THRESHOLD", "0.95"))
+
+CONVEX_URL              = os.getenv("CONVEX_URL", "")
+CONVEX_DEPLOY_KEY       = os.getenv("CONVEX_DEPLOY_KEY", "")
+
+BATCH_SIZE              = int(os.getenv("BATCH_SIZE", "20"))
+LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.6"))
+
+# Umbrales por etiqueta optimizados en validación (F1 máximo por clase)
+# Reemplaza el umbral global 0.5 — cada etiqueta tiene su distribución propia
+MMBERT_THRESHOLDS: dict[str, float] = {
+    "Bug":          float(os.getenv("THRESHOLD_BUG",          "0.64")),
+    "Balance":      float(os.getenv("THRESHOLD_BALANCE",       "0.47")),
+    "Criticism":    float(os.getenv("THRESHOLD_CRITICISM",     "0.56")),
+    "Suggestion":   float(os.getenv("THRESHOLD_SUGGESTION",    "0.51")),
+    "Appreciation": float(os.getenv("THRESHOLD_APPRECIATION",  "0.74")),
+    "Performance":  float(os.getenv("THRESHOLD_PERFORMANCE",   "0.67")),
+    "Junk":         float(os.getenv("THRESHOLD_JUNK",          "0.79")),
+}
+
+LABEL_NAMES = ["Bug", "Balance", "Criticism", "Suggestion", "Appreciation", "Performance", "Junk"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Firewall: datos de la Fase 1
+# ─────────────────────────────────────────────────────────────────────────────
+
+JUNK_TERMS: set[str] = {
+    "gg", "ggs", "ok", "okay", "lol", "lmao", "xd", "xdd", "lmfao",
+    "kek", "rofl", "omg", "omfg", "wtf", "bruh", "bro", "dude",
+    "yes", "no", "yep", "nope", "nah", "yea", "yeah", "hmm",
+    "haha", "hehe", "hihi", "jaja", "lel", "poggers", "pog",
+    "noice", "nice", "cool", "great", "good", "bad", "meh",
+    "trash", "garbage", "cope", "seethe", "based", "cringe",
+    "f", "rip", "oof", "ez", "ezpz", "izi", "+1", "-1",
+    "same", "this", "true", "facts", "real",
+}
+
+# Emoji unicode regex
+_EMOJI_RE = re.compile(
+    "[\U0001F600-\U0001F64F"
+    "\U0001F300-\U0001F5FF"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F1E0-\U0001F1FF"
+    "\U00002702-\U000027B0"
+    "\U000024C2-\U0001F251"
+    "\U0001f926-\U0001f937"
+    "\U00010000-\U0010ffff"
+    "\u2640-\u2642"
+    "\u2600-\u2B55"
+    "\u200d"
+    "\u23cf"
+    "\u23e9"
+    "\u231a"
+    "\ufe0f"
+    "\u3030"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Tipos de resultado interno
+# ─────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class Chunk:
+    chunk_text: str
+    vector: list[float]          # 768 dim
+    char_start: int
+    char_end: int
+    embedding_method: str = "late"
+    labels: list[str] = field(default_factory=list)
+    confidence_scores: dict[str, float] = field(default_factory=dict)
+    cache_hit: bool = False
+
+
+@dataclass
+class ProcessedMessage:
+    message: dict[str, Any]      # payload completo del scraper
+    chunks: list[Chunk]
+    low_confidence: bool = False
+    pipeline_phase: int = 6      # 6 = completado
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Clase principal del pipeline
+# ─────────────────────────────────────────────────────────────────────────────
+
+class Pipeline:
+    def __init__(self) -> None:
+        self._running = True
+        self._batch_buffer: list[ProcessedMessage] = []
+
+        # Conexiones — se inicializan en setup()
+        self.redis_client: redis.Redis | None = None
+        self.qdrant_client: QdrantClient | None = None
+        self.http_client: httpx.Client | None = None
+
+        # Modelos
+        self.gemma_tokenizer = None
+        self.gemma_model = None
+        self.mmbert_tokenizer = None
+        self.mmbert_model = None
+        self.nlp = None          # spaCy
+
+        # Señales
+        signal.signal(signal.SIGTERM, self._handle_sigterm)
+        signal.signal(signal.SIGINT, self._handle_sigterm)
+
+    # ── Ciclo de vida ─────────────────────────────────────────────────────────
+
+    def setup(self) -> None:
+        """Inicializa todas las conexiones y carga los modelos en memoria."""
+
+        # Redis
+        logger.info("Conectando a Redis...")
+        self.redis_client = redis.from_url(REDIS_URL, decode_responses=True)
+        self.redis_client.ping()
+        logger.info("Redis: OK")
+
+        # Qdrant
+        logger.info("Conectando a Qdrant...")
+        self.qdrant_client = QdrantClient(url=QDRANT_URL)
+        collections = [c.name for c in self.qdrant_client.get_collections().collections]
+        if QDRANT_COLLECTION not in collections:
+            raise RuntimeError(
+                f"Colección '{QDRANT_COLLECTION}' no existe en Qdrant. "
+                "Ejecútala antes: ver Paso 3.4 de la guía."
+            )
+        logger.info("Qdrant: OK (colección '%s' encontrada)", QDRANT_COLLECTION)
+
+        # HTTP client para Convex
+        if not CONVEX_URL or not CONVEX_DEPLOY_KEY:
+            logger.warning(
+                "CONVEX_URL o CONVEX_DEPLOY_KEY vacíos — "
+                "los datos procesados NO se enviarán a Convex."
+            )
+        self.http_client = httpx.Client(
+            timeout=30.0,
+            headers={
+                "Authorization": f"Convex {CONVEX_DEPLOY_KEY}",
+                "Content-Type": "application/json",
+            },
+        )
+
+        # spaCy
+        logger.info("Cargando spaCy (%s)...", SPACY_MODEL)
+        self.nlp = spacy.load(SPACY_MODEL)
+        logger.info("spaCy: OK")
+
+        # Gemma ONNX
+        logger.info("Cargando Gemma ONNX desde '%s'...", GEMMA_ONNX_PATH)
+        self.gemma_tokenizer = AutoTokenizer.from_pretrained(GEMMA_ONNX_PATH)
+        self.gemma_model = ORTModelForFeatureExtraction.from_pretrained(GEMMA_ONNX_PATH)
+        logger.info("Gemma ONNX: OK")
+
+        # mmBERT
+        logger.info("Cargando mmBERT desde '%s'...", MMBERT_PATH)
+        self.mmbert_tokenizer = AutoTokenizer.from_pretrained(MMBERT_PATH)
+        self.mmbert_model = AutoModelForSequenceClassification.from_pretrained(MMBERT_PATH)
+        self.mmbert_model.eval()
+        logger.info("mmBERT: OK")
+
+        logger.info("Pipeline listo. Esperando mensajes en Redis...")
+
+    def run(self) -> None:
+        """Bucle principal de consumo de Redis."""
+        while self._running:
+            try:
+                # blpop rotatorio sobre las 3 colas, timeout configurable
+                result = self.redis_client.blpop(REDIS_QUEUES, timeout=REDIS_BLPOP_TIMEOUT)
+                if result is None:
+                    # Timeout — no había mensajes, aprovechar para flush
+                    if self._batch_buffer:
+                        self._flush_batch()
+                    continue
+
+                _queue_key, raw_json = result
+                self._process_one(raw_json)
+
+            except redis.exceptions.RedisError as exc:
+                logger.error("Error Redis: %s — reintentando en 5s", exc)
+                time.sleep(5)
+            except Exception as exc:
+                logger.exception("Error inesperado procesando mensaje: %s", exc)
+
+        # Al salir del bucle, flush del buffer pendiente
+        if self._batch_buffer:
+            logger.info("Flush final del buffer antes de salir...")
+            self._flush_batch()
+
+    def teardown(self) -> None:
+        if self.http_client:
+            self.http_client.close()
+        logger.info("Pipeline detenido limpiamente.")
+
+    def _handle_sigterm(self, _sig, _frame) -> None:
+        logger.info("Señal de parada recibida — terminando tras el mensaje actual...")
+        self._running = False
+
+    # ── Procesamiento de un único mensaje ────────────────────────────────────
+
+    def _process_one(self, raw_json: str) -> None:
+        # FASE 0 — Ingesta y deserialización
+        try:
+            msg = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            logger.warning("JSON inválido, descartando: %s", exc)
+            return
+
+        source_type = self._detect_source(msg)
+        message_id = self._make_message_id(msg, source_type)
+        logger.debug("Procesando %s %s", source_type, message_id)
+
+        # FASE 1 — Firewall heurístico
+        if not self._firewall(msg.get("text", "")):
+            logger.debug("DROP firewall: %s", message_id)
+            return
+
+        # FASE 2 — Reconstrucción de contexto
+        full_text = self._build_full_text(msg)
+
+        # FASE 3 — Late Chunking
+        chunks = self._late_chunking(full_text)
+        if not chunks:
+            logger.debug("Sin chunks tras Late Chunking: %s", message_id)
+            return
+
+        # FASES 4 + 5 — Caché Qdrant + mmBERT
+        chunks = self._classify_chunks(chunks, game_id=int(msg.get("game_id", 0)), message_id=message_id)
+
+        # Calcular low_confidence: ningún chunk supera el umbral de confianza máximo
+        max_conf = max(
+            (max(c.confidence_scores.values()) for c in chunks if c.confidence_scores),
+            default=0.0,
+        )
+        low_confidence = max_conf < LOW_CONFIDENCE_THRESHOLD
+
+        processed = ProcessedMessage(
+            message=msg,
+            chunks=chunks,
+            low_confidence=low_confidence,
+        )
+
+        # FASE 6 — Batching
+        self._batch_buffer.append(processed)
+        if len(self._batch_buffer) >= BATCH_SIZE:
+            self._flush_batch()
+
+    # ── Fase 0 helpers ───────────────────────────────────────────────────────
+
+    def _detect_source(self, msg: dict) -> str:
+        t = msg.get("type", "")
+        if t == "message":
+            return "discord"
+        if t == "review":
+            return "steam"
+        if t in ("post", "comment"):
+            return "reddit"
+        return "unknown"
+
+    def _make_message_id(self, msg: dict, source_type: str) -> str:
+        raw = msg.get("message_id") or msg.get("id") or str(uuid4())
+        return f"{source_type}:{raw}"
+
+    # ── Fase 1 — Firewall heurístico ─────────────────────────────────────────
+
+    def _firewall(self, text: str) -> bool:
+        """
+        Devuelve True si el mensaje PASA el firewall (debe procesarse).
+        Devuelve False si debe descartarse (DROP).
+        """
+        if not text or not text.strip():
+            return False
+
+        # Regla 1: Longitud mínima de 3 palabras
+        words = text.split()
+        if len(words) < 3:
+            return False
+
+        # Regla 2: Texto compuesto solo por términos de basura
+        lower_words = {w.lower().strip(".,!?;:\"'()[]") for w in words}
+        if lower_words.issubset(JUNK_TERMS):
+            return False
+
+        # Regla 3: Solo emojis (tras eliminar espacios y emojis, queda vacío)
+        stripped = _EMOJI_RE.sub("", text).strip()
+        if not stripped:
+            return False
+
+        # Regla 4: Sin palabras alfanuméricas reconocibles
+        # (al menos 1 token con 2+ letras)
+        has_word = any(
+            sum(1 for c in w if c.isalpha()) >= 2
+            for w in words
+        )
+        if not has_word:
+            return False
+
+        return True
+
+    # ── Fase 2 — Reconstrucción de contexto ──────────────────────────────────
+
+    def _build_full_text(self, msg: dict) -> str:
+        """
+        Concatena el contexto previo al texto principal.
+        Si el mensaje Discord incluye channel_name (use_name_as_context=True
+        en el scraper), se añade como prefijo antes de embedar y clasificar.
+        El campo text de Convex se preserva limpio — el prefijo solo entra
+        en el texto que va a Gemma y mmBERT.
+        """
+        context: list[dict] = msg.get("context") or []
+        text: str = msg.get("text", "").strip()
+
+        parts = []
+
+        # Prefijo de canal — solo si el scraper lo envía explícitamente
+        # (use_name_as_context=True para ese canal en discord_monitor.db)
+        channel_name = msg.get("channel_name")
+        if channel_name:
+            parts.append(f"[#{channel_name}]")
+
+        # Contexto previo ordenado del más antiguo al más reciente
+        if context:
+            context_parts = [
+                c.get("text", "").strip()
+                for c in context
+                if c.get("text", "").strip()
+            ]
+            if context_parts:
+                parts.append(" ".join(context_parts))
+
+        parts.append(text)
+        return " ".join(parts)
+
+    # ── Fase 3 — Late Chunking ────────────────────────────────────────────────
+
+    def _late_chunking(self, full_text: str) -> list[Chunk]:
+        """
+        Implementa Late Chunking:
+          1. Forward pass global de Gemma ONNX para obtener token embeddings
+             con atención sobre todo el documento.
+          2. Segmentación de oraciones con spaCy (solo detecta límites char).
+          3. Cruce por offset_mapping para seleccionar tokens de cada oración.
+          4. Mean pooling por oración → vector 768 dim con contexto heredado.
+
+        Caso especial: si el texto supera ~480 tokens, se divide por párrafos
+        y cada párrafo se procesa de forma independiente.
+        """
+        # Heurística barata antes de tokenizar: ~1.3 tokens por palabra.
+        # Evita tokenizar sin límite textos enormes (reviews con markdown, etc.)
+        estimated_tokens = len(full_text.split()) * 1.3
+        if estimated_tokens > 480:
+            return self._late_chunking_long(full_text)
+
+        return self._late_chunking_single(full_text)
+
+    def _late_chunking_single(self, text: str) -> list[Chunk]:
+        """Late Chunking para un único bloque de texto (≤ 480 tokens estimados)."""
+        # Tokenización con offset_mapping
+        inputs = self.gemma_tokenizer(
+            text,
+            return_tensors="pt",
+            return_offsets_mapping=True,
+            truncation=True,
+            max_length=512,
+        )
+        offsets = inputs.pop("offset_mapping")[0].tolist()   # (seq_len, 2)
+
+        # Forward pass ONNX.
+        # IMPORTANTE: ORTModelForFeatureExtraction devuelve numpy arrays,
+        # NO tensores PyTorch. Operamos directamente con numpy para evitar
+        # la conversión innecesaria numpy → list → tensor.
+        output = self.gemma_model(**inputs)
+        token_embeddings = output.last_hidden_state[0]       # numpy (seq_len, 768)
+
+        # Segmentación con spaCy
+        doc = self.nlp(text)
+        sentences = [
+            (s.start_char, s.end_char, s.text.strip())
+            for s in doc.sents
+            if len(s.text.strip()) > 10
+        ]
+
+        chunks: list[Chunk] = []
+        for sent_start, sent_end, sent_text in sentences:
+            # Seleccionar tokens que caen dentro del span de la oración.
+            # tok_end > 0 excluye tokens especiales [CLS]/[PAD] con offset (0, 0).
+            mask = [
+                i for i, (tok_start, tok_end) in enumerate(offsets)
+                if tok_start >= sent_start and tok_end <= sent_end and tok_end > 0
+            ]
+            if not mask:
+                continue
+
+            # Mean pooling sobre numpy — más eficiente que ir a torch
+            chunk_vec = token_embeddings[mask].mean(axis=0).tolist()  # (768,)
+
+            chunks.append(Chunk(
+                chunk_text=sent_text,
+                vector=chunk_vec,
+                char_start=sent_start,
+                char_end=sent_end,
+                embedding_method="late",
+            ))
+
+        return chunks
+
+    def _late_chunking_long(self, full_text: str) -> list[Chunk]:
+        """
+        Documentos largos (> 480 tokens estimados): divide por párrafos y aplica
+        Late Chunking independientemente a cada párrafo.
+        Los vectores dentro de un párrafo heredan el contexto del párrafo.
+
+        El char_offset se calcula con str.find() desde la posición anterior
+        para ser robusto ante separadores con más de 2 newlines consecutivos.
+        """
+        paragraphs = [p.strip() for p in full_text.split("\n\n") if p.strip()]
+        if not paragraphs:
+            paragraphs = [full_text]
+
+        all_chunks: list[Chunk] = []
+        search_from = 0  # posición en full_text desde donde buscar el párrafo
+
+        for para in paragraphs:
+            para_chunks = self._late_chunking_single(para)
+
+            # Calcular la posición real del párrafo en el texto completo.
+            # Esto es correcto aunque haya \n\n\n o espacios extra entre párrafos.
+            para_start = full_text.find(para, search_from)
+            if para_start == -1:
+                # Fallback: si find falla (no debería), ajuste aproximado
+                para_start = search_from
+
+            for chunk in para_chunks:
+                chunk.char_start += para_start
+                chunk.char_end   += para_start
+            all_chunks.extend(para_chunks)
+
+            # Avanzar el cursor más allá del párrafo actual
+            search_from = para_start + len(para)
+
+        return all_chunks
+
+    # ── Fases 4 + 5 — Caché + Clasificación ──────────────────────────────────
+
+    def _classify_chunks(
+        self,
+        chunks: list[Chunk],
+        game_id: int,
+        message_id: str,
+    ) -> list[Chunk]:
+        """
+        Para cada chunk:
+          - Fase 4: busca en Qdrant. Si HIT copia las etiquetas.
+          - Fase 5: si MISS, clasifica con mmBERT y hace upsert en Qdrant.
+        """
+        miss_indices: list[int] = []
+
+        # Fase 4 — Búsqueda en caché Qdrant
+        for i, chunk in enumerate(chunks):
+            results = self.qdrant_client.search(
+                collection_name=QDRANT_COLLECTION,
+                query_vector=chunk.vector,
+                limit=1,
+                score_threshold=QDRANT_SCORE_THRESHOLD,
+            )
+            if results:
+                # HIT — copiar etiquetas de la caché
+                payload = results[0].payload or {}
+                chunk.labels            = payload.get("labels", [])
+                chunk.confidence_scores = payload.get("confidence_scores", {})
+                chunk.cache_hit         = True
+                logger.debug("Qdrant HIT para chunk: '%s...'", chunk.chunk_text[:40])
+            else:
+                # MISS — necesita mmBERT
+                chunk.cache_hit = False
+                miss_indices.append(i)
+
+        if not miss_indices:
+            return chunks
+
+        # Fase 5 — mmBERT en batch para todos los MISS
+        miss_texts = [chunks[i].chunk_text for i in miss_indices]
+
+        # Tokenizar en batch (padding + truncation)
+        encoded = self.mmbert_tokenizer(
+            miss_texts,
+            return_tensors="pt",
+            truncation=True,
+            max_length=512,
+            padding=True,
+        )
+
+        with torch.no_grad():
+            logits = self.mmbert_model(**encoded).logits   # (n_miss, 7)
+
+        probs = torch.sigmoid(logits).tolist()  # (n_miss, 7)
+
+        for idx_in_miss, chunk_idx in enumerate(miss_indices):
+            chunk = chunks[chunk_idx]
+            prob_row = probs[idx_in_miss]
+
+            confidence_scores = {label: round(prob_row[j], 4) for j, label in enumerate(LABEL_NAMES)}
+            active_labels = [
+                label for j, label in enumerate(LABEL_NAMES)
+                if prob_row[j] >= MMBERT_THRESHOLDS[label]
+            ]
+
+            chunk.labels            = active_labels
+            chunk.confidence_scores = confidence_scores
+
+            # Upsert en Qdrant para futuros cache hits
+            try:
+                self.qdrant_client.upsert(
+                    collection_name=QDRANT_COLLECTION,
+                    points=[PointStruct(
+                        id=str(uuid4()),
+                        vector=chunk.vector,
+                        payload={
+                            "chunk_text":        chunk.chunk_text,
+                            "labels":            chunk.labels,
+                            "confidence_scores": chunk.confidence_scores,
+                            "message_id":        message_id,
+                            "game_id":           game_id,
+                            "embedding_method":  chunk.embedding_method,
+                        },
+                    )],
+                )
+                logger.debug("Qdrant upsert OK para chunk: '%s...'", chunk.chunk_text[:40])
+            except Exception as exc:
+                logger.warning("Qdrant upsert falló: %s", exc)
+
+        return chunks
+
+    # ── Fase 6 — Batching a Convex ────────────────────────────────────────────
+
+    def _flush_batch(self) -> None:
+        """
+        Envía el buffer acumulado a Convex con una única Mutation.
+        El buffer se limpia siempre, aunque falle el envío, para no
+        bloquear el pipeline indefinidamente.
+        """
+        if not self._batch_buffer:
+            return
+
+        items = []
+        for pm in self._batch_buffer:
+            source_type = self._detect_source(pm.message)
+            game_id = int(pm.message.get("game_id", 0))
+            items.append({
+                "message": self._build_convex_message(pm.message, source_type, pm.low_confidence),
+                "chunks":  self._build_convex_chunks(pm.chunks, game_id),
+            })
+
+        logger.info("Enviando batch de %d mensajes a Convex...", len(items))
+
+        if CONVEX_URL and CONVEX_DEPLOY_KEY:
+            try:
+                result = self._convex_mutation("messages:insertBatch", {"items": items})
+                logger.info("Convex batch OK (%d mensajes)", len(items))
+
+                # FASE 7 — Evaluación de alertas
+                # Pasamos los vectores de los chunks ya calculados
+                # para que Convex calcule la similitud coseno sin llamar a Gemma.
+                self._check_alerts(items)
+
+                self._batch_buffer.clear()
+            except Exception as exc:
+                logger.error(
+                    "Error enviando a Convex (%d mensajes NO enviados): %s",
+                    len(items), exc,
+                )
+                # No llamamos a .clear() — los mensajes se reintentarán
+        else:
+            # Modo dry-run: loguear resumen sin enviar
+            for pm in self._batch_buffer:
+                source_type = self._detect_source(pm.message)
+                labels_set = {lb for c in pm.chunks for lb in c.labels}
+                logger.info(
+                    "[DRY-RUN] %s | game=%s | chunks=%d | etiquetas=%s | low_conf=%s",
+                    source_type,
+                    pm.message.get("game_id"),
+                    len(pm.chunks),
+                    labels_set or "ninguna",
+                    pm.low_confidence,
+                )
+            self._batch_buffer.clear()
+
+    def _build_convex_message(
+        self,
+        msg: dict,
+        source_type: str,
+        low_confidence: bool,
+    ) -> dict:
+        """
+        Construye el payload para la tabla `messages` de Convex.
+        Mapea los campos del dataclass del scraper al esquema Convex.
+        """
+        base = {
+            "source_type":     source_type,
+            "source_id":       str(msg.get("message_id") or msg.get("id") or ""),
+            "game_id":         int(msg.get("game_id", 0)),
+            "text":            msg.get("text", ""),
+            "timestamp":       int(msg.get("timestamp", 0)),
+            "fetched_at":      int(msg.get("fetched_at", 0)),
+            "low_confidence":  low_confidence,
+            "pipeline_phase":  6,
+        }
+
+        # Campos opcionales según fuente
+        if msg.get("context"):
+            base["context_json"] = json.dumps(msg["context"])
+
+        if source_type == "discord":
+            base.update({
+                "channel_id":      msg.get("channel_id"),
+                "guild_id":        msg.get("guild_id"),
+                "is_reply":        msg.get("is_reply", False),
+                "reply_to_id":     msg.get("reply_to_id"),
+                "has_attachments": msg.get("has_attachments", False),
+            })
+
+        elif source_type == "steam":
+            base.update({
+                "app_id":          msg.get("app_id"),
+                "recommended":     msg.get("recommended"),
+                "hours_played":    msg.get("hours_played"),
+                "score":           msg.get("score"),
+                "url":             msg.get("url"),
+                "early_access":    msg.get("early_access", False),
+                "language":        msg.get("language"),
+            })
+
+        elif source_type == "reddit":
+            base.update({
+                "parent_id":       msg.get("parent_id"),
+                "reddit_type":     msg.get("type"),     # "post" | "comment"
+                "url":             msg.get("url"),
+                "score":           msg.get("score"),
+            })
+
+        return base
+
+    def _build_convex_chunks(self, chunks: list[Chunk], game_id: int) -> list[dict]:
+        """
+        Construye el payload para la tabla `chunks` de Convex.
+        Incluye el vector completo de 768 dims para vectorSearch y
+        game_id para el índice by_game_label y el vectorIndex filtrado.
+        """
+        return [
+            {
+                "chunk_index":        i,
+                "chunk_text":         c.chunk_text,
+                "embedding":          c.vector,          # 768 floats
+                "labels":             c.labels,
+                "confidence_scores":  c.confidence_scores,
+                "cache_hit":          c.cache_hit,
+                "embedding_method":   c.embedding_method,
+                "game_id":            game_id,           # necesario para vectorSearch filtrado
+            }
+            for i, c in enumerate(chunks)
+        ]
+
+    def _check_alerts(self, items: list) -> None:
+        """
+        FASE 7 — Evaluación de alertas.
+
+        Llama a la mutation checkAlerts de Convex con los vectores de los chunks
+        ya calculados en el pipeline. Convex calcula la similitud coseno con las
+        alertas semánticas activas y evalúa el volumen para las alertas de tipo
+        etiqueta.
+
+        Se ejecuta de forma no bloqueante: un error aquí no afecta al flujo
+        principal ni al buffer — los mensajes ya están en Convex.
+        """
+        if not items:
+            return
+
+        # Construir payload: message_id, game_id, y chunks con vector + labels
+        alert_items = []
+        for item in items:
+            msg = item.get("message", {})
+            chunks_payload = [
+                {
+                    "chunk_text": c.get("chunk_text", ""),
+                    "vector":     c.get("embedding", []),   # 768 floats
+                    "labels":     c.get("labels", []),
+                }
+                for c in item.get("chunks", [])
+                if c.get("embedding")  # solo chunks con vector válido
+            ]
+            if not chunks_payload:
+                continue
+
+            alert_items.append({
+                "message_id": msg.get("source_id", ""),
+                "game_id":    int(msg.get("game_id", 0)),
+                "chunks":     chunks_payload,
+            })
+
+        if not alert_items:
+            return
+
+        try:
+            self._convex_mutation("alerts:checkAlerts", {"items": alert_items})
+            logger.debug("Fase 7 OK — alertas evaluadas para %d mensajes", len(alert_items))
+        except Exception as exc:
+            # No relanzar — las alertas son best-effort
+            logger.warning("Fase 7: error evaluando alertas (no crítico): %s", exc)
+
+    def _convex_mutation(self, path: str, args: dict) -> dict:
+        """
+        Llama a una Mutation de Convex vía HTTP API.
+        path: nombre de la función, ej. "messages:insertBatch"
+        """
+        url = f"{CONVEX_URL.rstrip('/')}/api/mutation"
+        payload = {"path": path, "args": args}
+        resp = self.http_client.post(url, json=payload)
+        if not resp.is_success:
+            # Intentar extraer mensaje de error del body JSON de Convex
+            try:
+                error_body = resp.json()
+                error_msg = error_body.get("message") or error_body.get("error") or resp.text
+            except Exception:
+                error_msg = resp.text[:500]
+            raise httpx.HTTPStatusError(
+                f"Convex {resp.status_code}: {error_msg}",
+                request=resp.request,
+                response=resp,
+            )
+        return resp.json()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Punto de entrada
+# ─────────────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    pipeline = Pipeline()
+    try:
+        pipeline.setup()
+        pipeline.run()
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        logger.exception("Error fatal en el pipeline: %s", exc)
+        sys.exit(1)
+    finally:
+        pipeline.teardown()
+
+
+if __name__ == "__main__":
+    main()
