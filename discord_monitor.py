@@ -114,6 +114,9 @@ class DiscordMessage:
                       Opción C: hilo de reply si existe, ventana de
                       CONTEXT_WINDOW mensajes anteriores si no.
                       Los nodos NO incluyen autor (protección de datos).
+    channel_name    : nombre del canal (ej: "bug-reports"). Solo presente
+                      si use_name_as_context=True en monitored_channels.
+                      El pipeline lo usa como prefijo de contexto para mmBERT.
     """
     type: str
     game_id: int
@@ -126,7 +129,8 @@ class DiscordMessage:
     has_attachments: bool
     is_reply: bool
     reply_to_id: Optional[str]
-    context: list   # [{id: str, text: str}, ...]
+    context: list            # [{id: str, text: str}, ...]
+    channel_name: Optional[str] = None  # solo si use_name_as_context=True
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -195,15 +199,27 @@ class Database:
         with self.conn() as c:
             c.executescript("""
                 CREATE TABLE IF NOT EXISTS monitored_channels (
-                    channel_id TEXT    NOT NULL,
-                    guild_id   TEXT    NOT NULL,
-                    game_id    INTEGER NOT NULL,
-                    active     BOOLEAN NOT NULL DEFAULT TRUE,
+                    channel_id          TEXT    NOT NULL,
+                    guild_id            TEXT    NOT NULL,
+                    game_id             INTEGER NOT NULL,
+                    active              BOOLEAN NOT NULL DEFAULT TRUE,
+                    channel_name        TEXT,
+                    use_name_as_context BOOLEAN NOT NULL DEFAULT FALSE,
                     PRIMARY KEY (channel_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_channels_active
                     ON monitored_channels(active);
             """)
+            # Migración defensiva para BDs existentes sin las nuevas columnas.
+            # Si la columna ya existe, SQLite lanza OperationalError — lo ignoramos.
+            for stmt in [
+                "ALTER TABLE monitored_channels ADD COLUMN channel_name TEXT",
+                "ALTER TABLE monitored_channels ADD COLUMN use_name_as_context BOOLEAN NOT NULL DEFAULT FALSE",
+            ]:
+                try:
+                    c.execute(stmt)
+                except Exception:
+                    pass  # columna ya existe — OK
 
     def wal_checkpoint(self):
         # [V4#14] Trunca el archivo .db-wal cuando ha crecido.
@@ -213,18 +229,27 @@ class Database:
             except sqlite3.OperationalError:
                 pass
 
-    def get_active_channel_map(self) -> dict[str, int]:
+    def get_active_channel_map(self) -> dict[str, dict]:
         """
-        [BUG#3] Devuelve dict {channel_id → game_id} de canales activos.
-        Permite obtener game_id sin query adicional en on_message.
+        Devuelve dict {channel_id → info} de canales activos.
+        info = {game_id, channel_name, use_name_as_context}
         """
         with self.conn() as c:
             rows = c.execute(
-                "SELECT channel_id, game_id FROM monitored_channels WHERE active=1"
+                "SELECT channel_id, game_id, channel_name, use_name_as_context "
+                "FROM monitored_channels WHERE active=1"
             ).fetchall()
-        return {r["channel_id"]: int(r["game_id"]) for r in rows}
+        return {
+            r["channel_id"]: {
+                "game_id":              int(r["game_id"]),
+                "channel_name":         r["channel_name"],
+                "use_name_as_context":  bool(r["use_name_as_context"]),
+            }
+            for r in rows
+        }
 
-    def add_channel(self, channel_id, guild_id, game_id):
+    def add_channel(self, channel_id, guild_id, game_id,
+                    channel_name: str = "", use_name_as_context: bool = False):
         with self.transaction() as c:
             existing = c.execute(
                 "SELECT active FROM monitored_channels WHERE channel_id=?",
@@ -233,13 +258,17 @@ class Database:
             if existing:
                 if existing["active"]: return False
                 c.execute(
-                    "UPDATE monitored_channels SET active=1, game_id=? WHERE channel_id=?",
-                    (game_id, channel_id)
+                    "UPDATE monitored_channels "
+                    "SET active=1, game_id=?, channel_name=?, use_name_as_context=? "
+                    "WHERE channel_id=?",
+                    (game_id, channel_name, use_name_as_context, channel_id)
                 )
                 return True
             c.execute(
-                "INSERT INTO monitored_channels (channel_id, guild_id, game_id) VALUES (?,?,?)",
-                (channel_id, guild_id, game_id)
+                "INSERT INTO monitored_channels "
+                "(channel_id, guild_id, game_id, channel_name, use_name_as_context) "
+                "VALUES (?,?,?,?,?)",
+                (channel_id, guild_id, game_id, channel_name, use_name_as_context)
             )
         return True
 
@@ -310,8 +339,8 @@ class DiscordMonitorBot(discord.Client):
         self.db = db
         self.publisher = publisher
 
-        # [BUG#3] Caché como dict {channel_id → game_id}
-        self._channel_map: dict[str, int] = {}
+        # [BUG#3] Caché como dict {channel_id → {game_id, channel_name, use_name_as_context}}
+        self._channel_map: dict[str, dict] = {}
         self._cache_lock = threading.Lock()
 
         # [V4#13] Caché en memoria de mensajes recientes por canal.
@@ -336,6 +365,12 @@ class DiscordMonitorBot(discord.Client):
 
     def get_game_id(self, channel_id: str) -> Optional[int]:
         """[BUG#3] Una sola lectura de memoria, sin query SQLite."""
+        with self._cache_lock:
+            info = self._channel_map.get(channel_id)
+            return info["game_id"] if info else None
+
+    def get_channel_info(self, channel_id: str) -> Optional[dict]:
+        """Devuelve {game_id, channel_name, use_name_as_context} o None."""
         with self._cache_lock:
             return self._channel_map.get(channel_id)
 
@@ -423,6 +458,11 @@ class DiscordMonitorBot(discord.Client):
                 message, channel_id, is_reply, reply_to_id
             )
 
+            channel_info = self.get_channel_info(channel_id)
+            channel_name_ctx = None
+            if channel_info and channel_info.get("use_name_as_context"):
+                channel_name_ctx = channel_info.get("channel_name")
+
             msg = DiscordMessage(
                 type="message",
                 game_id=game_id,
@@ -436,6 +476,7 @@ class DiscordMonitorBot(discord.Client):
                 is_reply=is_reply,
                 reply_to_id=reply_to_id,
                 context=context,
+                channel_name=channel_name_ctx,   # None si use_name_as_context=False
             )
 
             self.publisher.publish(msg)
@@ -547,8 +588,9 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         return await call_next(request)
 
     class AddChannelRequest(BaseModel):
-        channel_id: str
-        game_id:    int
+        channel_id:          str
+        game_id:             int
+        use_name_as_context: bool = False
 
     class ChannelResponse(BaseModel):
         channel_id: str; guild_id: str; game_id: int; active: bool
@@ -618,11 +660,18 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         channel = bot.get_channel(int(body.channel_id))
         if channel is None:
             raise HTTPException(404, f"Canal {body.channel_id} no encontrado")
+        # El nombre viene del objeto Discord — más robusto que recibirlo del frontend
+        channel_name = channel.name
         guild_id = str(channel.guild.id)
-        if not db.add_channel(body.channel_id, guild_id, body.game_id):
+        if not db.add_channel(body.channel_id, guild_id, body.game_id,
+                              channel_name=channel_name,
+                              use_name_as_context=body.use_name_as_context):
             raise HTTPException(409, f"Canal {body.channel_id} ya monitorizado")
         bot.refresh_channel_cache()
-        logger.info(f"Canal activado: {body.channel_id} (guild={guild_id}, game_id={body.game_id})")
+        logger.info(
+            f"Canal activado: {body.channel_id} ({channel_name!r}, "
+            f"game_id={body.game_id}, ctx={body.use_name_as_context})"
+        )
         return ChannelResponse(
             channel_id=body.channel_id, guild_id=guild_id,
             game_id=body.game_id, active=True
@@ -634,6 +683,26 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
             raise HTTPException(404, f"Canal {channel_id} no encontrado o ya inactivo")
         bot.refresh_channel_cache()
         logger.info(f"Canal desactivado: {channel_id}")
+
+    class UpdateChannelRequest(BaseModel):
+        use_name_as_context: bool
+
+    @app.patch("/channels/{channel_id}", status_code=200)
+    def update_channel(channel_id: str, body: UpdateChannelRequest):
+        """Actualiza use_name_as_context de un canal ya registrado."""
+        with db.transaction() as c:
+            cur = c.execute(
+                "UPDATE monitored_channels "
+                "SET use_name_as_context=? "
+                "WHERE channel_id=? AND active=1",
+                (body.use_name_as_context, channel_id)
+            )
+        if cur.rowcount == 0:
+            raise HTTPException(404, f"Canal {channel_id} no encontrado o inactivo")
+        bot.refresh_channel_cache()
+        logger.info(f"Canal {channel_id} ctx={body.use_name_as_context}")
+        return {"channel_id": channel_id,
+                "use_name_as_context": body.use_name_as_context}
 
     return app
 
