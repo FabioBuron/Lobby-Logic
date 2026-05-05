@@ -330,8 +330,10 @@ class Database:
         with self.conn() as c:
             c.executescript("""
                 CREATE TABLE IF NOT EXISTS games (
-                    game_id  INTEGER NOT NULL, app_id INTEGER NOT NULL,
-                    active   BOOLEAN NOT NULL DEFAULT TRUE,
+                    game_id    INTEGER NOT NULL,
+                    app_id     INTEGER NOT NULL,
+                    active     BOOLEAN NOT NULL DEFAULT TRUE,
+                    start_hour INTEGER NOT NULL DEFAULT 9,
                     PRIMARY KEY (game_id, app_id)
                 );
                 CREATE TABLE IF NOT EXISTS app_state (
@@ -350,6 +352,11 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_sent_reviews_created
                     ON sent_reviews(created_at);
             """)
+            # Migración defensiva para BDs existentes sin start_hour
+            try:
+                c.execute("ALTER TABLE games ADD COLUMN start_hour INTEGER NOT NULL DEFAULT 9")
+            except Exception:
+                pass  # columna ya existe — OK
 
     def wal_checkpoint(self):
         # [V4#14] Trunca el archivo .db-wal cuando ha crecido.
@@ -502,14 +509,14 @@ class SteamMonitor:
         if deleted:
             logger.info(f"Limpieza sent_reviews: {deleted} registros eliminados")
 
-    def add_game(self, game_id, app_id):
+    def add_game(self, game_id, app_id, start_hour: int = 9):
         with self.db.transaction() as c:
             cur = c.execute(
-                "INSERT OR IGNORE INTO games (game_id, app_id) VALUES (?,?)",
-                (game_id, app_id)
+                "INSERT OR IGNORE INTO games (game_id, app_id, start_hour) VALUES (?,?,?)",
+                (game_id, app_id, start_hour)
             )
             inserted = cur.rowcount > 0
-        if inserted: logger.info(f"Registrado: game_id={game_id} → app_id={app_id}")
+        if inserted: logger.info(f"Registrado: game_id={game_id} → app_id={app_id} start_hour={start_hour}")
         return inserted
 
     def remove_game(self, game_id, app_id):
@@ -528,6 +535,15 @@ class SteamMonitor:
                 "SELECT game_id, app_id, active FROM games ORDER BY game_id"
             ).fetchall()
         return [{"game_id": int(r["game_id"]), "app_id": int(r["app_id"]), "active": bool(r["active"])} for r in rows]
+
+    def list_games_with_start_hour(self):
+        """Para el scheduler — devuelve game_id, active y start_hour."""
+        with self.db.conn() as c:
+            rows = c.execute(
+                "SELECT game_id, active, start_hour FROM games"
+            ).fetchall()
+        return [{"game_id": int(r["game_id"]), "active": bool(r["active"]),
+                 "start_hour": int(r["start_hour"])} for r in rows]
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -548,8 +564,9 @@ def create_api(monitor: SteamMonitor) -> FastAPI:
         return await call_next(request)
 
     class AddGameRequest(BaseModel):
-        game_id: int
-        app_id:  int
+        game_id:    int
+        app_id:     int
+        start_hour: int = 9   # hora UTC de primera ejecución (0–23)
 
         @field_validator("game_id")
         @classmethod
@@ -563,6 +580,12 @@ def create_api(monitor: SteamMonitor) -> FastAPI:
             if v <= 0: raise ValueError("app_id debe ser positivo")
             return v
 
+        @field_validator("start_hour")
+        @classmethod
+        def valid_hour(cls, v):
+            if not (0 <= v <= 23): raise ValueError("start_hour debe ser 0–23")
+            return v
+
     class GameResponse(BaseModel):
         game_id: int; app_id: int; active: bool
 
@@ -574,7 +597,7 @@ def create_api(monitor: SteamMonitor) -> FastAPI:
 
     @app.post("/games", status_code=201, response_model=GameResponse)
     def add_game(body: AddGameRequest):
-        if not monitor.add_game(body.game_id, body.app_id):
+        if not monitor.add_game(body.game_id, body.app_id, body.start_hour):
             raise HTTPException(409, f"game_id={body.game_id} app_id={body.app_id} ya existe")
         return GameResponse(game_id=body.game_id, app_id=body.app_id, active=True)
 
@@ -591,16 +614,50 @@ def create_api(monitor: SteamMonitor) -> FastAPI:
 # ─────────────────────────────────────────────────────────────────
 
 def run_scheduler(monitor: SteamMonitor):
-    logger.info(f"Scheduler iniciado — ciclo cada {CYCLE_HOURS}h")
+    """
+    Scheduler basado en start_hour por juego.
+    Cada juego tiene su propia hora de inicio (start_hour UTC).
+    El ciclo corre cada 8h desde esa hora: start_hour, start_hour+8, start_hour+16.
+
+    Si hay varios juegos con distintos start_hour, se programa una tarea
+    por cada combinación de hora única. En la práctica la mayoría de juegos
+    compartirán el mismo start_hour y habrá 3 tareas activas.
+    """
+    logger.info("Scheduler iniciado — modo start_hour por juego")
     time.sleep(5)
+
+    # Primer ciclo inmediato al arrancar
     if not monitor.should_stop:
-        try: monitor.run_cycle()
-        except Exception: logger.exception("Error en primer ciclo")
-    schedule.every(CYCLE_HOURS).hours.do(monitor.run_cycle)
+        try:
+            monitor.run_cycle()
+        except Exception:
+            logger.exception("Error en primer ciclo")
+
+    def _schedule_for_hour(h: int):
+        """Programa run_cycle a las h:00, h+8:00 y h+16:00 UTC."""
+        for offset in (0, 8, 16):
+            run_at = f"{(h + offset) % 24:02d}:00"
+            schedule.every().day.at(run_at, "UTC").do(monitor.run_cycle)
+            logger.info(f"  Programado ciclo a las {run_at} UTC")
+
+    def _refresh_schedule():
+        """Recalcula las tareas según los start_hour actuales en la BD."""
+        schedule.clear()
+        games = monitor.db.list_games_with_start_hour()
+        hours = {g["start_hour"] for g in games if g["active"]} or {9}
+        for h in sorted(hours):
+            _schedule_for_hour(h)
+
+    _refresh_schedule()
+
+    # Refrescar cada hora por si se añadió un juego con nuevo start_hour
+    schedule.every().hour.do(_refresh_schedule)
+
     while not monitor.should_stop:
         schedule.run_pending()
         for _ in range(6):
-            if monitor.should_stop: break
+            if monitor.should_stop:
+                break
             time.sleep(10)
 
 
