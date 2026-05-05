@@ -370,6 +370,7 @@ class Database:
                     game_id   INTEGER NOT NULL,
                     subreddit TEXT    NOT NULL,
                     active    BOOLEAN NOT NULL DEFAULT TRUE,
+                    start_hour INTEGER NOT NULL DEFAULT 9,
                     PRIMARY KEY (game_id, subreddit)
                 );
                 CREATE TABLE IF NOT EXISTS subreddit_state (
@@ -400,6 +401,11 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_sent_comments_utc
                     ON sent_comments(created_utc);
             """)
+            # Migración defensiva para BDs existentes sin start_hour
+            try:
+                c.execute("ALTER TABLE games ADD COLUMN start_hour INTEGER NOT NULL DEFAULT 9")
+            except Exception:
+                pass  # columna ya existe — OK
 
     def wal_checkpoint(self):
         # [V4#14] Trunca el archivo .db-wal cuando ha crecido.
@@ -664,15 +670,15 @@ class SubredditMonitor:
         if deleted:
             logger.info(f"Limpieza por antigüedad: {deleted} sent_comments eliminados")
 
-    def add_game(self, game_id, subreddit):
+    def add_game(self, game_id, subreddit, start_hour: int = 9):
         with self.db.transaction() as c:
             cur = c.execute(
-                "INSERT OR IGNORE INTO games (game_id, subreddit) VALUES (?,?)",
-                (game_id, subreddit)
+                "INSERT OR IGNORE INTO games (game_id, subreddit, start_hour) VALUES (?,?,?)",
+                (game_id, subreddit, start_hour)
             )
             inserted = cur.rowcount > 0
         if inserted:
-            logger.info(f"Registrado: game_id={game_id} → r/{subreddit}")
+            logger.info(f"Registrado: game_id={game_id} → r/{subreddit} start_hour={start_hour}")
         return inserted
 
     def remove_game(self, game_id, subreddit):
@@ -692,6 +698,15 @@ class SubredditMonitor:
                 "SELECT game_id, subreddit, active FROM games ORDER BY game_id"
             ).fetchall()
         return [{"game_id": int(r["game_id"]), "subreddit": r["subreddit"], "active": bool(r["active"])} for r in rows]
+
+    def list_games_with_start_hour(self):
+        """Para el scheduler — devuelve game_id, active y start_hour."""
+        with self.db.conn() as c:
+            rows = c.execute(
+                "SELECT game_id, active, start_hour FROM games"
+            ).fetchall()
+        return [{"game_id": int(r["game_id"]), "active": bool(r["active"]),
+                 "start_hour": int(r["start_hour"])} for r in rows]
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -719,8 +734,9 @@ def create_api(monitor: SubredditMonitor) -> FastAPI:
         return await call_next(request)
 
     class AddGameRequest(BaseModel):
-        game_id:   int
-        subreddit: str
+        game_id:    int
+        subreddit:  str
+        start_hour: int = 9   # hora UTC de primera ejecución (0–23)
 
         @field_validator("subreddit")
         @classmethod
@@ -739,6 +755,12 @@ def create_api(monitor: SubredditMonitor) -> FastAPI:
             if v <= 0: raise ValueError("game_id debe ser positivo")
             return v
 
+        @field_validator("start_hour")
+        @classmethod
+        def valid_hour(cls, v):
+            if not (0 <= v <= 23): raise ValueError("start_hour debe ser 0–23")
+            return v
+
     class GameResponse(BaseModel):
         game_id: int; subreddit: str; active: bool
 
@@ -750,7 +772,7 @@ def create_api(monitor: SubredditMonitor) -> FastAPI:
 
     @app.post("/games", status_code=201, response_model=GameResponse)
     def add_game(body: AddGameRequest):
-        if not monitor.add_game(body.game_id, body.subreddit):
+        if not monitor.add_game(body.game_id, body.subreddit, body.start_hour):
             raise HTTPException(409, f"game_id={body.game_id} subreddit='{body.subreddit}' ya existe")
         return GameResponse(game_id=body.game_id, subreddit=body.subreddit, active=True)
 
@@ -767,16 +789,41 @@ def create_api(monitor: SubredditMonitor) -> FastAPI:
 # ─────────────────────────────────────────────────────────────────
 
 def run_scheduler(monitor: SubredditMonitor):
-    logger.info(f"Scheduler iniciado — ciclo cada {CYCLE_HOURS}h")
+    """
+    Scheduler basado en start_hour por juego.
+    Cada juego tiene su propia hora de inicio (start_hour UTC).
+    El ciclo corre cada 8h desde esa hora: start_hour, start_hour+8, start_hour+16.
+    """
+    logger.info("Scheduler iniciado — modo start_hour por juego")
     time.sleep(5)
+
     if not monitor.should_stop:
-        try: monitor.run_cycle()
-        except Exception: logger.exception("Error en primer ciclo")
-    schedule.every(CYCLE_HOURS).hours.do(monitor.run_cycle)
+        try:
+            monitor.run_cycle()
+        except Exception:
+            logger.exception("Error en primer ciclo")
+
+    def _schedule_for_hour(h: int):
+        for offset in (0, 8, 16):
+            run_at = f"{(h + offset) % 24:02d}:00"
+            schedule.every().day.at(run_at, "UTC").do(monitor.run_cycle)
+            logger.info(f"  Programado ciclo a las {run_at} UTC")
+
+    def _refresh_schedule():
+        schedule.clear()
+        games = monitor.list_games_with_start_hour()
+        hours = {g["start_hour"] for g in games if g["active"]} or {9}
+        for h in sorted(hours):
+            _schedule_for_hour(h)
+
+    _refresh_schedule()
+    schedule.every().hour.do(_refresh_schedule)
+
     while not monitor.should_stop:
         schedule.run_pending()
         for _ in range(6):
-            if monitor.should_stop: break
+            if monitor.should_stop:
+                break
             time.sleep(10)
 
 
