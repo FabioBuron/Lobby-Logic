@@ -1,0 +1,18 @@
+module.exports = {
+  apps: [
+    {
+      name: 'motor-search',
+      script: 'search_engine.py',
+      interpreter: './venv/bin/python',
+      cwd: '/home/ubuntu/lobby-logic',
+      autorestart: true,
+      max_restarts: 10,
+      min_uptime: '30s',
+      max_memory_restart: '1500M',
+      kill_timeout: 15000,
+      out_file: './logs/motor-search.out.log',
+      error_file: './logs/motor-search.err.log',
+      merge_logs: true,
+    },
+  ],
+};
