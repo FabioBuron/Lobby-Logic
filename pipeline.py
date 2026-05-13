@@ -252,6 +252,17 @@ class Pipeline:
         self.mmbert_tokenizer = AutoTokenizer.from_pretrained(MMBERT_PATH)
         self.mmbert_model = AutoModelForSequenceClassification.from_pretrained(MMBERT_PATH)
         self.mmbert_model.eval()
+        # Cuantización dinámica int8 — reduce el modelo 4x y latencia ~2x en CPU
+        # con pérdida típica <1% F1. Si notas degradación, comentar este bloque.
+        #try:
+        #    self.mmbert_model = torch.quantization.quantize_dynamic(
+        #        self.mmbert_model,
+        #        {torch.nn.Linear},
+        #        dtype=torch.qint8,
+        #    )
+        #    logger.info("mmBERT cuantizado a int8")
+        #except Exception as e:
+        #    logger.warning("No se pudo cuantizar mmBERT, sigo con fp32:%s", e)
         logger.info("mmBERT: OK")
 
         logger.info("Pipeline listo. Esperando mensajes en Redis...")
@@ -586,7 +597,7 @@ class Pipeline:
         )
 
         with torch.no_grad():
-            logits = self.mmbert_model(**encoded).logits   # (n_miss, 7)
+            logits = self.mmbert_model(**encoded).logits # (n_miss, 7)
 
         probs = torch.sigmoid(logits).tolist()  # (n_miss, 7)
 
