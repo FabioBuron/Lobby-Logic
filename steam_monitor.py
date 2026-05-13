@@ -272,6 +272,12 @@ class ReviewFetcher:
         if not rec_id: return None
         author = raw.get("author", {})
         minutes = _safe_int(author.get("playtime_at_review"), default=0)
+        if "written_during_early_access" not in raw:
+            logger.warning(
+                "Steam JSON sin 'written_during_early_access' "
+                "— review_id=%s app_id=%s. Posible cambio de schema.",
+                rec_id, app_id
+        )
         return {
             "id":           rec_id,
             "app_id":       app_id,
@@ -491,11 +497,18 @@ class SteamMonitor:
 
     def _mark_sent(self, reviews, app_id):
         if not reviews: return
-        with self.db.transaction() as c:
-            c.executemany(
-                "INSERT OR IGNORE INTO sent_reviews (id, app_id, created_at) VALUES (?,?,?)",
-                [(r["id"], app_id, r["timestamp"]) for r in reviews]
-            )
+        
+        CHUNK = 500
+        rows = [(r["id"], app_id, r["timestamp"]) for r in reviews]
+ 
+        for i in range(0, len(rows), CHUNK):
+            batch = rows[i:i + CHUNK]
+
+            with self.db.transaction() as c:
+              c.executemany(
+                  "INSERT OR IGNORE INTO sent_reviews (id, app_id, created_at) VALUES (?,?,?)",
+                  batch
+              )
 
     def _cleanup_old_sent_reviews(self):
         # [BUG#12] Purga reviews más viejas que SENT_REVIEWS_MAX_AGE.
