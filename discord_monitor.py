@@ -283,19 +283,19 @@ class Database:
     def list_channels(self):
         with self.conn() as c:
             rows = c.execute(
-                "SELECT channel_id, guild_id, game_id, active FROM monitored_channels ORDER BY guild_id"
+                "SELECT channel_id, guild_id, game_id, active, channel_name, use_name_as_context FROM monitored_channels ORDER BY guild_id"
             ).fetchall()
         return [{"channel_id": r["channel_id"], "guild_id": r["guild_id"],
-                 "game_id": int(r["game_id"]), "active": bool(r["active"])} for r in rows]
+                 "game_id": int(r["game_id"]), "active": bool(r["active"]), "channel_name": r["channel_name"], "use_name_as_context": bool(r["use_name_as_context"])} for r in rows]
 
     def list_channels_for_guild(self, guild_id):
         with self.conn() as c:
             rows = c.execute(
-                "SELECT channel_id, game_id, active FROM monitored_channels WHERE guild_id=?",
+                "SELECT channel_id, game_id, active, channel_name, use_name_as_context FROM monitored_channels WHERE guild_id=?",
                 (guild_id,)
             ).fetchall()
         return [{"channel_id": r["channel_id"], "game_id": int(r["game_id"]),
-                 "active": bool(r["active"])} for r in rows]
+                 "active": bool(r["active"]), "channel_name": r["channel_name"], "use_name_as_context": bool(r["use_name_as_context"])} for r in rows]
 
     def deactivate_guild_channels(self, guild_id):
         """[BUG#8] Desactiva (no borra) los canales de un servidor."""
@@ -593,7 +593,7 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         use_name_as_context: bool = False
 
     class ChannelResponse(BaseModel):
-        channel_id: str; guild_id: str; game_id: int; active: bool
+        channel_id: str; guild_id: str; game_id: int; active: bool; channel_name: str | None = None; use_name_as_context: bool = False
 
     @app.get("/health")
     def health():
