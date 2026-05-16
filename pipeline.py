@@ -768,7 +768,7 @@ class Pipeline:
             for i, c in enumerate(chunks)
         ]
 
-    def _check_alerts(self, items: list) -> None:
+    def _check_alerts(self, items: list, convex_id_map: dict[str, str] | None = None) -> None:
         """
         FASE 7 — Evaluación de alertas.
 
@@ -786,11 +786,13 @@ class Pipeline:
 
         # Construir payload: message_id, game_id, y chunks con vector + labels
         id_map = convex_id_map or {}
-        alert_items = []
+        by_game: dict[int, list[dict]] = {}
+        
         for item in items:
             msg = item.get("message", {})
             source_id = str(msg.get("source_id", ""))
             convex_id  = id_map.get(source_id, source_id)   # fallback al source_id si no hay mapping
+            game_id   = int(msg.get("game_id", 0))
             chunks_payload = [
                 {
                     "chunk_text": c.get("chunk_text", ""),
@@ -802,19 +804,20 @@ class Pipeline:
             ]
             if not chunks_payload:
                 continue
+            by_game.setdefault(game_id, []).append({   # ← rellenar by_game
+                "message_id": convex_id,
+                "game_id":    game_id,
+                "chunks":     chunks_payload})
+            
 
-            alert_items.append({
-                "message_id": convex_id,      # ← _id real de Convex
-                "game_id":    int(msg.get("game_id", 0)),
-                "chunks":     chunks_payload,
-            })
-
-        if not alert_items:
+        if not by_game:
             return
-
+        # Enviar un único payload con todos los items ya agrupados lógicamente
+        # (Convex los recibe en orden de game_id para facilitar el caché interno)
+        alert_items = [item for gid in sorted(by_game) for item in by_game[gid]]
         try:
             self._convex_mutation("alerts:checkAlerts", {"items": alert_items})
-            logger.debug("Fase 7 OK — alertas evaluadas para %d mensajes", len(alert_items))
+            logger.debug("Fase 7 OK — %d mensajes evaluados en %d juegos", len(alert_items), len(by_game))
         except Exception as exc:
             # No relanzar — las alertas son best-effort
             logger.warning("Fase 7: error evaluando alertas (no crítico): %s", exc)
