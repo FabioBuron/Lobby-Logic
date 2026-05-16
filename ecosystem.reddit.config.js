@@ -15,6 +15,10 @@ module.exports = {
       out_file: './logs/motor-reddit.out.log',
       error_file: './logs/motor-reddit.err.log',
       merge_logs: true,
+      env: {
+      CORS_ORIGINS: "https://www.lobbylogic.qzz.io",
+      ENV: "production",
+      }
     },
   ],
 };
