@@ -708,6 +708,18 @@ class SubredditMonitor:
         return [{"game_id": int(r["game_id"]), "active": bool(r["active"]),
                  "start_hour": int(r["start_hour"])} for r in rows]
 
+    def set_game_active(self, game_id: int, active: bool) -> bool:
+        """Pausa o reanuda todos los subreddits de un juego."""
+        with self.db.transaction() as c:
+            cur = c.execute(
+                "UPDATE games SET active=? WHERE game_id=?",
+                (1 if active else 0, game_id)
+            )
+        updated = cur.rowcount > 0
+        if updated:
+            logger.info("game_id=%d → active=%s", game_id, active)
+        return updated
+
 
 # ─────────────────────────────────────────────────────────────────
 # API FastAPI
@@ -781,8 +793,15 @@ def create_api(monitor: SubredditMonitor) -> FastAPI:
         if not monitor.remove_game(game_id, subreddit):
             raise HTTPException(404, f"No encontrado: game_id={game_id} subreddit='{subreddit}'")
 
-    return app
+    class SetActiveRequest(BaseModel):
+        active: bool
 
+    @app.patch("/games/{game_id}/active", status_code=200)
+    def set_game_active(game_id: int, body: SetActiveRequest):
+        if not monitor.set_game_active(game_id, body.active):
+            raise HTTPException(404, f"game_id={game_id} no encontrado")
+        return {"game_id": game_id, "active": body.active}
+    return app
 
 # ─────────────────────────────────────────────────────────────────
 # Scheduler + Entry point
