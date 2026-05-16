@@ -39,7 +39,6 @@ GEMMA_ONNX_PATH = os.getenv("GEMMA_ONNX_PATH", "./models/gemma_onnx")
 API_HOST        = os.getenv("API_HOST", "127.0.0.1")
 API_PORT        = int(os.getenv("API_PORT", "8003"))
 API_SECRET      = os.getenv("API_SECRET", "")
-CORS_ORIGINS    = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -47,6 +46,16 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger("search-engine")
+
+ENV = os.getenv("ENV", "development")
+CORS_ORIGINS_RAW = os.getenv("CORS_ORIGINS", "")
+if ENV == "production" and not CORS_ORIGINS_RAW:
+    logger.critical(
+        "CORS_ORIGINS no está definida. En producción es obligatoria. "
+        "Ejemplo: CORS_ORIGINS=https://www.lobbylogic.qzz.io"
+    )
+    sys.exit(1)
+CORS_ORIGINS = CORS_ORIGINS_RAW.split(",") if CORS_ORIGINS_RAW else ["http://localhost:3000"]
 
 # ─────────────────────────────────────────────────────────────────
 # Carga del modelo (una sola vez al arrancar)
