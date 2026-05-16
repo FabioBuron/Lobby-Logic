@@ -699,12 +699,27 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
             )
         if cur.rowcount == 0:
             raise HTTPException(404, f"Canal {channel_id} no encontrado o inactivo")
+        with db.conn() as c:
+            row = c.execute(
+                "SELECT channel_id, guild_id, game_id, active, channel_name, use_name_as_context "
+                "FROM monitored_channels WHERE channel_id=?",
+                (channel_id,)
+            ).fetchone()
+
+        if not row:
+            raise HTTPException(500, "Canal actualizado pero no encontrado en BD")
+
         bot.refresh_channel_cache()
         logger.info(f"Canal {channel_id} ctx={body.use_name_as_context}")
-        return {"channel_id": channel_id,
-                "use_name_as_context": body.use_name_as_context}
 
-    return app
+        return ChannelResponse(
+            channel_id=row["channel_id"],
+            guild_id=row["guild_id"],
+            game_id=int(row["game_id"]),
+            active=bool(row["active"]),
+            channel_name=row["channel_name"],
+            use_name_as_context=bool(row["use_name_as_context"]),
+        )
 
 
 # ─────────────────────────────────────────────────────────────────
