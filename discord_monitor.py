@@ -306,6 +306,15 @@ class Database:
             ).rowcount
         return count
 
+    def set_game_channels_active(self, game_id: int, active: bool) -> int:
+        """Activa o desactiva todos los canales de un juego. Devuelve filas afectadas."""
+        with self.transaction() as c:
+            cur = c.execute(
+                "UPDATE monitored_channels SET active=? WHERE game_id=?",
+                (1 if active else 0, game_id)
+            )
+        return cur.rowcount
+
 
 # ─────────────────────────────────────────────────────────────────
 # Bot de Discord
@@ -720,6 +729,16 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
             channel_name=row["channel_name"],
             use_name_as_context=bool(row["use_name_as_context"]),
         )
+
+    class SetActiveRequest(BaseModel):
+        active: bool
+
+    @app.patch("/games/{game_id}/active", status_code=200)
+    def set_game_active(game_id: int, body: SetActiveRequest):
+        affected = db.set_game_channels_active(game_id, body.active)
+        if affected == 0:
+            raise HTTPException(404, f"No hay canales para game_id={game_id}")
+        return {"game_id": game_id, "active": body.active, "channels_affected": affected}
 
 
 # ─────────────────────────────────────────────────────────────────
