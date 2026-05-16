@@ -53,7 +53,6 @@ CYCLE_HOURS              = int(os.getenv("CYCLE_HOURS", "10"))
 REDIS_QUEUE_KEY          = os.getenv("REDIS_QUEUE_KEY", "steam:messages")
 REDIS_URL                = os.getenv("REDIS_URL", "redis://localhost:6379")
 DB_PATH                  = os.getenv("DB_PATH", "steam_monitor.db")
-CORS_ORIGINS             = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
 API_HOST                 = os.getenv("API_HOST", "0.0.0.0")
 API_PORT                 = int(os.getenv("API_PORT", "8001"))
 STEAM_DELAY_SECONDS      = float(os.getenv("STEAM_DELAY_SECONDS", "1.5"))
@@ -75,7 +74,15 @@ logging.basicConfig(
 sys.stdout.reconfigure(line_buffering=True)
 logger = logging.getLogger("steam_monitor")
 
-
+ENV = os.getenv("ENV", "development")
+CORS_ORIGINS_RAW = os.getenv("CORS_ORIGINS", "")
+if ENV == "production" and not CORS_ORIGINS_RAW:
+    logger.critical(
+        "CORS_ORIGINS no está definida. En producción es obligatoria. "
+        "Ejemplo: CORS_ORIGINS=https://www.lobbylogic.qzz.io"
+    )
+    sys.exit(1)
+CORS_ORIGINS = CORS_ORIGINS_RAW.split(",") if CORS_ORIGINS_RAW else ["http://localhost:3000"]
 # ─────────────────────────────────────────────────────────────────
 # Mensaje publicado en Redis
 # ─────────────────────────────────────────────────────────────────
