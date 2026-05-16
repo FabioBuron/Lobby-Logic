@@ -656,7 +656,7 @@ def run_scheduler(monitor: SteamMonitor):
     def _refresh_schedule():
         """Recalcula las tareas según los start_hour actuales en la BD."""
         schedule.clear()
-        games = monitor.db.list_games_with_start_hour()
+        games = monitor.list_games_with_start_hour()
         hours = {g["start_hour"] for g in games if g["active"]} or {9}
         for h in sorted(hours):
             _schedule_for_hour(h)
