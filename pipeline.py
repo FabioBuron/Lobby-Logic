@@ -667,7 +667,8 @@ class Pipeline:
                 # FASE 7 — Evaluación de alertas
                 # Pasamos los vectores de los chunks ya calculados
                 # para que Convex calcule la similitud coseno sin llamar a Gemma.
-                self._check_alerts(items)
+                convex_id_map: dict[str, str] = (result or {}).get("mapping", {})
+                self._check_alerts(items, convex_id_map)
 
                 self._batch_buffer.clear()
             except Exception as exc:
@@ -778,14 +779,18 @@ class Pipeline:
 
         Se ejecuta de forma no bloqueante: un error aquí no afecta al flujo
         principal ni al buffer — los mensajes ya están en Convex.
+        convex_id_map: mapping source_id → _id real de Convex devuelto por insertBatch.
         """
         if not items:
             return
 
         # Construir payload: message_id, game_id, y chunks con vector + labels
+        id_map = convex_id_map or {}
         alert_items = []
         for item in items:
             msg = item.get("message", {})
+            source_id = str(msg.get("source_id", ""))
+            convex_id  = id_map.get(source_id, source_id)   # fallback al source_id si no hay mapping
             chunks_payload = [
                 {
                     "chunk_text": c.get("chunk_text", ""),
@@ -799,7 +804,7 @@ class Pipeline:
                 continue
 
             alert_items.append({
-                "message_id": msg.get("source_id", ""),
+                "message_id": convex_id,      # ← _id real de Convex
                 "game_id":    int(msg.get("game_id", 0)),
                 "chunks":     chunks_payload,
             })
