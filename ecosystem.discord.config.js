@@ -13,6 +13,9 @@ module.exports = {
       out_file: './logs/motor-discord.out.log',
       error_file: './logs/motor-discord.err.log',
       merge_logs: true,
+      env: {
+      CORS_ORIGINS: "https://www.lobbylogic.qzz.io",      
+      }
     },
   ],
 };
