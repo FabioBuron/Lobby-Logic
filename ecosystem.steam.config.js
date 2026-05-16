@@ -13,6 +13,10 @@ module.exports = {
       out_file: './logs/motor-steam.out.log',
       error_file: './logs/motor-steam.err.log',
       merge_logs: true,
+      env: {
+      CORS_ORIGINS: "https://www.lobbylogic.qzz.io",
+      ENV: "production",
+      }
     },
   ],
 };
