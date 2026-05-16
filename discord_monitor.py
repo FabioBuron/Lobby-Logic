@@ -627,12 +627,32 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         return {"invite_url": url}
 
     @app.get("/servers")
-    def list_servers():
+    def list_servers(game_id: int | None = None):
+        """
+        Si se pasa game_id, devuelve solo los guilds que tienen canales
+        monitorizados activos para ese juego.
+        Sin game_id, devuelve todos (uso interno / admin).
+        """
+        if game_id is not None:
+            # Obtener guild_ids con canales activos para este juego
+            channels = db.list_channels()
+            allowed_guilds = {
+                ch["guild_id"]
+                for ch in channels
+                if ch["game_id"] == game_id and ch["active"]
+            }
+            guilds = [g for g in bot.guilds if str(g.id) in allowed_guilds]
+        else:
+            guilds = bot.guilds
+
         return [
-            {"guild_id": str(g.id), "name": g.name,
-             "icon": str(g.icon) if g.icon else None,
-             "member_count": g.member_count}
-            for g in bot.guilds
+            {
+                "guild_id":     str(g.id),
+                "name":         g.name,
+                "icon":         str(g.icon) if g.icon else None,
+                "member_count": g.member_count,
+            }
+            for g in guilds
         ]
 
     @app.get("/servers/{guild_id}/channels")
