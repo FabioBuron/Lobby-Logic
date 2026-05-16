@@ -719,6 +719,7 @@ class Pipeline:
         if source_type == "discord":
             base.update({
                 "channel_id":      msg.get("channel_id"),
+                "channel_name":    msg.get("channel_name"),
                 "guild_id":        msg.get("guild_id"),
                 "is_reply":        msg.get("is_reply", False),
                 "reply_to_id":     msg.get("reply_to_id"),
