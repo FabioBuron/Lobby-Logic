@@ -79,6 +79,11 @@ CONTEXT_WINDOW     = int(os.getenv("CONTEXT_WINDOW", "3"))
 # Clave secreta compartida con Next.js. Vacío = sin auth (solo desarrollo).
 API_SECRET         = os.getenv("API_SECRET", "")
 
+
+ENV = os.getenv("ENV", "development")   # "production" | "development"
+
+
+
 # ─────────────────────────────────────────────────────────────────
 # Logging para PM2
 # ─────────────────────────────────────────────────────────────────
@@ -91,7 +96,15 @@ logging.basicConfig(
 sys.stdout.reconfigure(line_buffering=True)
 logger = logging.getLogger("discord_monitor")
 
+CORS_ORIGINS_RAW = os.getenv("CORS_ORIGINS", "")
+if ENV == "production" and not CORS_ORIGINS_RAW:
+    logger.critical(
+        "CORS_ORIGINS no está definida. En producción es obligatoria. "
+        "Ejemplo: CORS_ORIGINS=https://app.lobbylogic.gg"
+    )
+    sys.exit(1)
 
+CORS_ORIGINS = CORS_ORIGINS_RAW.split(",") if CORS_ORIGINS_RAW else ["http://localhost:3000"]
 # ─────────────────────────────────────────────────────────────────
 # Estructura del mensaje publicado en Redis
 # ─────────────────────────────────────────────────────────────────
@@ -586,7 +599,7 @@ class DiscordMonitorBot(discord.Client):
 def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
     app = FastAPI(title="Discord Monitor API", version="3.0.0")
     app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS,
-                       allow_methods=["GET","POST","DELETE"], allow_headers=["*"])
+                       allow_methods=["GET","POST","DELETE","PATCH"], allow_headers=["Content-Type", "X-API-Key"], allow_credentials=False,)
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
