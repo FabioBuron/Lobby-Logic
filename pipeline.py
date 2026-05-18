@@ -26,6 +26,7 @@ Variables de entorno (.env.pipeline):
   QDRANT_SCORE_THRESHOLD    0.95
   CONVEX_URL                https://TU_DEPLOYMENT.convex.cloud
   CONVEX_DEPLOY_KEY         TU_DEPLOY_KEY
+  CONVEX_SITE_URL     = os.getenv("CONVEX_SITE_URL", "")
   BATCH_SIZE                20
   LOW_CONFIDENCE_THRESHOLD  0.6
   THRESHOLD_BUG             0.64
@@ -95,6 +96,8 @@ QDRANT_SCORE_THRESHOLD  = float(os.getenv("QDRANT_SCORE_THRESHOLD", "0.95"))
 
 CONVEX_URL              = os.getenv("CONVEX_URL", "")
 CONVEX_DEPLOY_KEY       = os.getenv("CONVEX_DEPLOY_KEY", "")
+CONVEX_SITE_URL         = os.getenv("CONVEX_SITE_URL", "")
+
 
 BATCH_SIZE              = int(os.getenv("BATCH_SIZE", "20"))
 LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.6"))
@@ -223,15 +226,14 @@ class Pipeline:
         logger.info("Qdrant: OK (colección '%s' encontrada)", QDRANT_COLLECTION)
 
         # HTTP client para Convex
-        if not CONVEX_URL or not CONVEX_DEPLOY_KEY:
+        if not CONVEX_SITE_URL or not CONVEX_DEPLOY_KEY:
             logger.warning(
-                "CONVEX_URL o CONVEX_DEPLOY_KEY vacíos — "
+                "CONVEX_SITE_URL o CONVEX_DEPLOY_KEY vacíos — "
                 "los datos procesados NO se enviarán a Convex."
             )
         self.http_client = httpx.Client(
             timeout=30.0,
             headers={
-                "Authorization": f"Convex {CONVEX_DEPLOY_KEY}",
                 "Content-Type": "application/json",
             },
         )
@@ -659,16 +661,10 @@ class Pipeline:
 
         logger.info("Enviando batch de %d mensajes a Convex...", len(items))
 
-        if CONVEX_URL and CONVEX_DEPLOY_KEY:
+        if CONVEX_SITE_URL and CONVEX_DEPLOY_KEY:
             try:
-                result = self._convex_mutation("messages:insertBatch", {"items": items})
+                result = self._send_to_convex(items)
                 logger.info("Convex batch OK (%d mensajes)", len(items))
-
-                # FASE 7 — Evaluación de alertas
-                # Pasamos los vectores de los chunks ya calculados
-                # para que Convex calcule la similitud coseno sin llamar a Gemma.
-                convex_id_map: dict[str, str] = (result or {}).get("mapping", {})
-                self._check_alerts(items, convex_id_map)
 
                 self._batch_buffer.clear()
             except Exception as exc:
@@ -768,60 +764,30 @@ class Pipeline:
             for i, c in enumerate(chunks)
         ]
 
-    def _check_alerts(self, items: list, convex_id_map: dict[str, str] | None = None) -> None:
+
+    def _send_to_convex(self, items: list) -> dict:
         """
-        FASE 7 — Evaluación de alertas.
-
-        Llama a la mutation checkAlerts de Convex con los vectores de los chunks
-        ya calculados en el pipeline. Convex calcula la similitud coseno con las
-        alertas semánticas activas y evalúa el volumen para las alertas de tipo
-        etiqueta.
-
-        Se ejecuta de forma no bloqueante: un error aquí no afecta al flujo
-        principal ni al buffer — los mensajes ya están en Convex.
-        convex_id_map: mapping source_id → _id real de Convex devuelto por insertBatch.
+        Envía el batch al httpAction POST /ingest en CONVEX_SITE_URL.
+        El httpAction autentica con api_key en el body y llama internamente
+        a insertBatchInternal y checkAlertsInternal.
         """
-        if not items:
-            return
-
-        # Construir payload: message_id, game_id, y chunks con vector + labels
-        id_map = convex_id_map or {}
-        by_game: dict[int, list[dict]] = {}
-        
-        for item in items:
-            msg = item.get("message", {})
-            source_id = str(msg.get("source_id", ""))
-            convex_id  = id_map.get(source_id, source_id)   # fallback al source_id si no hay mapping
-            game_id   = int(msg.get("game_id", 0))
-            chunks_payload = [
-                {
-                    "chunk_text": c.get("chunk_text", ""),
-                    "vector":     c.get("embedding", []),   # 768 floats
-                    "labels":     c.get("labels", []),
-                }
-                for c in item.get("chunks", [])
-                if c.get("embedding")  # solo chunks con vector válido
-            ]
-            if not chunks_payload:
-                continue
-            by_game.setdefault(game_id, []).append({   # ← rellenar by_game
-                "message_id": convex_id,
-                "game_id":    game_id,
-                "chunks":     chunks_payload})
-            
-
-        if not by_game:
-            return
-        # Enviar un único payload con todos los items ya agrupados lógicamente
-        # (Convex los recibe en orden de game_id para facilitar el caché interno)
-        alert_items = [item for gid in sorted(by_game) for item in by_game[gid]]
-        try:
-            self._convex_mutation("alerts:checkAlerts", {"items": alert_items})
-            logger.debug("Fase 7 OK — %d mensajes evaluados en %d juegos", len(alert_items), len(by_game))
-        except Exception as exc:
-            # No relanzar — las alertas son best-effort
-            logger.warning("Fase 7: error evaluando alertas (no crítico): %s", exc)
-
+        url = f"{CONVEX_SITE_URL.rstrip('/')}/ingest"
+        resp = self.http_client.post(
+            url,
+            json={"messages": items, "api_key": CONVEX_DEPLOY_KEY},
+        )
+        if not resp.is_success:
+            try:
+                error_body = resp.json()
+                error_msg = error_body.get("message") or error_body.get("error") or resp.text
+            except Exception:
+                error_msg = resp.text[:500]
+            raise httpx.HTTPStatusError(
+                f"Convex ingest {resp.status_code}: {error_msg}",
+                request=resp.request,
+                response=resp,
+            )
+        return resp.json()
     def _convex_mutation(self, path: str, args: dict) -> dict:
         """
         Llama a una Mutation de Convex vía HTTP API.
