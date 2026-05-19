@@ -692,7 +692,11 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         return channels
 
     @app.get("/channels", response_model=list[ChannelResponse])
-    def list_channels(): return db.list_channels()
+    def list_channels(game_id: int | None = None):
+        channels = db.list_channels()
+        if game_id is not None:
+            channels = [ch for ch in channels if int(ch["game_id"]) == game_id]
+        return channels
 
     @app.post("/channels", status_code=201, response_model=ChannelResponse)
     def add_channel(body: AddChannelRequest):
