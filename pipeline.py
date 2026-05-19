@@ -654,9 +654,14 @@ class Pipeline:
         for pm in self._batch_buffer:
             source_type = self._detect_source(pm.message)
             game_id = int(pm.message.get("game_id", 0))
+            msg_payload = self._build_convex_message(pm.message, source_type, pm.low_confidence)
             items.append({
-                "message": self._build_convex_message(pm.message, source_type, pm.low_confidence),
-                "chunks":  self._build_convex_chunks(pm.chunks, game_id),
+                "source_type": msg_payload["source_type"],
+                "source_id":   msg_payload["source_id"],
+                "game_id":     game_id,
+                "timestamp":   msg_payload["timestamp"],
+                "message": {k: v for k, v in msg_payload.items() if k not in {"source_type", "source_id", "game_id", "timestamp"}},
+                "chunks": self._build_convex_chunks(pm.chunks, game_id),
             })
 
         logger.info("Enviando batch de %d mensajes a Convex...", len(items))
