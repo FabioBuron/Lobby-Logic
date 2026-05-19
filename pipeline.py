@@ -25,7 +25,7 @@ Variables de entorno (.env.pipeline):
   QDRANT_COLLECTION         chunks
   QDRANT_SCORE_THRESHOLD    0.95
   CONVEX_URL                https://TU_DEPLOYMENT.convex.cloud
-  CONVEX_DEPLOY_KEY         TU_DEPLOY_KEY
+  CONVEX_DEPLOY_         TU_DEPLOY_
   CONVEX_SITE_URL     = os.getenv("CONVEX_SITE_URL", "")
   BATCH_SIZE                20
   LOW_CONFIDENCE_THRESHOLD  0.6
@@ -78,6 +78,8 @@ logger = logging.getLogger("pipeline")
 
 load_dotenv(os.getenv("ENV_FILE", ".env.pipeline"))
 
+INGEST_API_KEY          = os.getenv("INGEST_API_KEY", "")
+
 REDIS_URL               = os.getenv("REDIS_URL", "redis://localhost:6379")
 REDIS_QUEUES_RAW        = os.getenv("REDIS_QUEUES", "discord:messages,steam:messages,reddit:messages")
 REDIS_QUEUES            = [q.strip() for q in REDIS_QUEUES_RAW.split(",")]
@@ -95,7 +97,7 @@ QDRANT_COLLECTION       = os.getenv("QDRANT_COLLECTION", "chunks")
 QDRANT_SCORE_THRESHOLD  = float(os.getenv("QDRANT_SCORE_THRESHOLD", "0.95"))
 
 CONVEX_URL              = os.getenv("CONVEX_URL", "")
-CONVEX_DEPLOY_KEY       = os.getenv("CONVEX_DEPLOY_KEY", "")
+CONVEX_DEPLOY_       = os.getenv("CONVEX_DEPLOY_", "")
 CONVEX_SITE_URL         = os.getenv("CONVEX_SITE_URL", "")
 
 
@@ -226,9 +228,9 @@ class Pipeline:
         logger.info("Qdrant: OK (colección '%s' encontrada)", QDRANT_COLLECTION)
 
         # HTTP client para Convex
-        if not CONVEX_SITE_URL or not CONVEX_DEPLOY_KEY:
+        if not CONVEX_SITE_URL or not CONVEX_DEPLOY_:
             logger.warning(
-                "CONVEX_SITE_URL o CONVEX_DEPLOY_KEY vacíos — "
+                "CONVEX_SITE_URL o CONVEX_DEPLOY_ vacíos — "
                 "los datos procesados NO se enviarán a Convex."
             )
         self.http_client = httpx.Client(
@@ -281,7 +283,7 @@ class Pipeline:
                         self._flush_batch()
                     continue
 
-                _queue_key, raw_json = result
+                _queue_, raw_json = result
                 self._process_one(raw_json)
 
             except redis.exceptions.RedisError as exc:
@@ -666,7 +668,7 @@ class Pipeline:
 
         logger.info("Enviando batch de %d mensajes a Convex...", len(items))
 
-        if CONVEX_SITE_URL and CONVEX_DEPLOY_KEY:
+        if CONVEX_SITE_URL and CONVEX_DEPLOY_:
             try:
                 result = self._send_to_convex(items)
                 logger.info("Convex batch OK (%d mensajes)", len(items))
@@ -773,13 +775,17 @@ class Pipeline:
     def _send_to_convex(self, items: list) -> dict:
         """
         Envía el batch al httpAction POST /ingest en CONVEX_SITE_URL.
-        El httpAction autentica con api_key en el body y llama internamente
+        El httpAction autentica con INGEST_API_KEY en el header y llama internamente
         a insertBatchInternal y checkAlertsInternal.
         """
         url = f"{CONVEX_SITE_URL.rstrip('/')}/ingest"
         resp = self.http_client.post(
             url,
-            json={"messages": items, "api_key": CONVEX_DEPLOY_KEY},
+            headers={
+                "X-API-Key": INGEST_API_KEY,
+                "Content-Type": "application/json",
+            },
+            json={"messages": items},
         )
         if not resp.is_success:
             try:
@@ -825,7 +831,7 @@ def main() -> None:
     try:
         pipeline.setup()
         pipeline.run()
-    except KeyboardInterrupt:
+    except boardInterrupt:
         pass
     except Exception as exc:
         logger.exception("Error fatal en el pipeline: %s", exc)
