@@ -480,75 +480,75 @@ class SubredditMonitor:
         comments_to_mark: list[tuple[str, list[dict]]] = []
 
         
-        try:
-            new_posts = self.post_fetcher.fetch_new_posts(
-                subreddit, since_utc=state["last_post_utc"]
-            )
-            logger.info(f"game_id={game_id} r/{subreddit}: {len(new_posts)} posts nuevos")
+        
+        new_posts = self.post_fetcher.fetch_new_posts(
+            subreddit, since_utc=state["last_post_utc"]
+        )
+        logger.info(f"game_id={game_id} r/{subreddit}: {len(new_posts)} posts nuevos")
 
-            for post in new_posts:
-                post_id = post.get("id")
-                if not post_id:
-                    continue
-                title    = post.get("title", "") or ""
-                selftext = post.get("selftext", "") or ""
-                post_text = f"{title} {selftext}".strip()
-                post_url  = self._build_post_url(post, subreddit, post_id)
+        for post in new_posts:
+            post_id = post.get("id")
+            if not post_id:
+                continue
+            title    = post.get("title", "") or ""
+            selftext = post.get("selftext", "") or ""
+            post_text = f"{title} {selftext}".strip()
+            post_url  = self._build_post_url(post, subreddit, post_id)
 
-                messages.append(RedditMessage(
-                    type="post", game_id=game_id, id=post_id,
-                    parent_id=None, text=post_text,
-                    score=_safe_int(post.get("score"), default=0),
-                    timestamp=_safe_int(post.get("created_utc"), default=now),
-                    fetched_at=now, url=post_url, context=[]
-                ))
+             messages.append(RedditMessage(
+                type="post", game_id=game_id, id=post_id,
+                parent_id=None, text=post_text,
+                score=_safe_int(post.get("score"), default=0),
+                timestamp=_safe_int(post.get("created_utc"), default=now),
+                 fetched_at=now, url=post_url, context=[]
+            ))
 
                 # [BUG#7] ON CONFLICT DO UPDATE para actualizar post_text
-                self._register_active_post(
-                    post_id, subreddit, game_id,
-                    _safe_int(post.get("created_utc"), default=now),
-                    post_text
-                )
-                comment_messages, unsent_comments = self._process_comments(
-                    post_id,
-                    post_text,
-                    game_id,
-                    post_url,
-                    now,
-                )
-                messages.extend(comment_messages)
-                if unsent_comments:
-                    comments_to_mark.append((post_id, unsent_comments))
+            self._register_active_post(
+                post_id, subreddit, game_id,
+                _safe_int(post.get("created_utc"), default=now),
+                post_text
+            )
+            comment_messages, unsent_comments = self._process_comments(
+                post_id,
+                post_text,
+                game_id,
+                post_url,
+                now,
+            )
+            messages.extend(comment_messages)
+            if unsent_comments:
+                comments_to_mark.append((post_id, unsent_comments))
 
-            active_posts = self._get_active_posts(subreddit)
-            new_post_ids = {p["id"] for p in new_posts if p.get("id")}
-            for post in active_posts:
-                if post["id"] in new_post_ids:
-                    continue
-                post_url = f"https://reddit.com/r/{subreddit}/comments/{post['id']}/"
-                comment_messages, unsent_comments = self._process_comments(
-                    post["id"],
-                    post["post_text"],
-                    game_id,
-                    post_url,
-                    now,
-                )
-                messages.extend(comment_messages)
-                if unsent_comments:
-                    comments_to_mark.append((post["id"], unsent_comments))
-            # Si Redis falla, lanza excepción y NO marcamos comments ni avanzamos cursor.
-            self.publisher.publish_many(messages)
+        active_posts = self._get_active_posts(subreddit)
+        new_post_ids = {p["id"] for p in new_posts if p.get("id")}
+        for post in active_posts:
+            if post["id"] in new_post_ids:
+                continue
+            post_url = f"https://reddit.com/r/{subreddit}/comments/{post['id']}/"
+            comment_messages, unsent_comments = self._process_comments(
+                post["id"],
+                post["post_text"],
+                game_id,
+                post_url,
+                now,
+            )
+            messages.extend(comment_messages)
+            if unsent_comments:
+                comments_to_mark.append((post["id"], unsent_comments))
+        # Si Redis falla, lanza excepción y NO marcamos comments ni avanzamos cursor.
+        self.publisher.publish_many(messages)
 
-            for post_id, comments in comments_to_mark:
-                self._mark_sent(comments, post_id)
+        for post_id, comments in comments_to_mark:
+            self._mark_sent(comments, post_id)
                   
-            valid_utcs = [
-                _safe_int(p.get("created_utc"))
-                for p in new_posts
-                if _safe_int(p.get("created_utc")) > 0
-            ]
-            latest_utc = max(valid_utcs) if valid_utcs else state["last_post_utc"]
-            self._update_state(game_id, subreddit, now, latest_utc)
+        valid_utcs = [
+            _safe_int(p.get("created_utc"))
+            for p in new_posts
+            if _safe_int(p.get("created_utc")) > 0
+        ]
+        latest_utc = max(valid_utcs) if valid_utcs else state["last_post_utc"]
+        self._update_state(game_id, subreddit, now, latest_utc)
 
 
 
