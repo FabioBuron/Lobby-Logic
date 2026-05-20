@@ -598,7 +598,11 @@ def create_api(monitor: SteamMonitor) -> FastAPI:
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
-        if API_SECRET and request.url.path != "/health":
+        if ENV == "production" and not API_SECRET:
+            logger.critical("API_SECRET obligatorio en produccion")
+            sys.exit(1)
+
+        if request.url.path != "/health":
             key = request.headers.get("X-API-Key", "")
             if key != API_SECRET:
                 return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
