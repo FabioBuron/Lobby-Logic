@@ -834,7 +834,7 @@ def main() -> None:
     try:
         pipeline.setup()
         pipeline.run()
-    except boardInterrupt:
+    except KeyboardInterrupt:
         pass
     except Exception as exc:
         logger.exception("Error fatal en el pipeline: %s", exc)
