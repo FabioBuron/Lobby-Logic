@@ -25,7 +25,6 @@ Variables de entorno (.env.pipeline):
   QDRANT_COLLECTION         chunks
   QDRANT_SCORE_THRESHOLD    0.95
   CONVEX_URL                https://TU_DEPLOYMENT.convex.cloud
-  CONVEX_DEPLOY_         TU_DEPLOY_
   CONVEX_SITE_URL     = os.getenv("CONVEX_SITE_URL", "")
   BATCH_SIZE                20
   LOW_CONFIDENCE_THRESHOLD  0.6
@@ -235,7 +234,7 @@ class Pipeline:
         # HTTP client para Convex
         if not CONVEX_SITE_URL:
             logger.warning(
-                "CONVEX_SITE_URL o CONVEX_DEPLOY_ vacíos — "
+                "CONVEX_SITE_URL  vacíos — "
                 "los datos procesados NO se enviarán a Convex."
             )
         self.http_client = httpx.Client(
@@ -683,18 +682,11 @@ class Pipeline:
                 logger.error("Error enviando a Convex (%d mensajes NO enviados): %s", len(items), exc,)
                 # No limpiar buffer: se reintentará.
         else:
+            logger.critical("CONVEX_SITE_URL vacio: no se puede enviar a Convex")
             # Modo dry-run: loguear resumen sin enviar
-            for pm in self._batch_buffer:
-                source_type = self._detect_source(pm.message)
-                labels_set = {lb for c in pm.chunks for lb in c.labels}
-                logger.info(
-                    "[DRY-RUN] %s | game=%s | chunks=%d | etiquetas=%s | low_conf=%s",
-                    source_type,
-                    pm.message.get("game_id"),
-                    len(pm.chunks),
-                    labels_set or "ninguna",
-                    pm.low_confidence,
-                )
+            if os.getenv("ENV") == "production":
+                raise RuntimeError("CONVEX_SITE_URL obligatorio en produccion")
+            # Solo en desarrollo dry-run explicito.  
             self._batch_buffer.clear()
 
     def _build_convex_message(
