@@ -462,10 +462,7 @@ class SteamMonitor:
             latest_utc = max(valid_utcs) if valid_utcs else state["last_review_utc"]
             self._update_state(app_id, now, latest_utc)
 
-        finally:
-            # [V4#4] Publicar siempre lo construido aunque haya excepciones.
-            self.publisher.publish_many(messages)
-            self._mark_sent(unsent, app_id)
+
 
     # ── SQLite ───────────────────────────────────────────────────
 
