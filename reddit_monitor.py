@@ -550,8 +550,7 @@ class SubredditMonitor:
             latest_utc = max(valid_utcs) if valid_utcs else state["last_post_utc"]
             self._update_state(game_id, subreddit, now, latest_utc)
 
-        finally:
-            self.publisher.publish_many(messages)
+
 
     def _process_comments(self, post_id, post_text, game_id, post_url, now):
         all_comments = self.comment_fetcher.fetch_comments(post_id, post_text)
