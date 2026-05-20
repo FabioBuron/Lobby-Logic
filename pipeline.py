@@ -717,11 +717,14 @@ class Pipeline:
             "low_confidence":  low_confidence,
             "pipeline_phase":  6,
         }
-
+        
         # Campos opcionales según fuente
         if msg.get("context"):
             base["context_json"] = json.dumps(msg["context"])
 
+        if source_type == "reddit":
+            source_id = f"{msg.get('type')}:{msg.get('id')}"
+          
         if source_type == "discord":
             base.update({
                 "channel_id":      msg.get("channel_id"),
