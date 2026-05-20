@@ -709,7 +709,7 @@ class Pipeline:
         """
         base = {
             "source_type":     source_type,
-            "source_id":       str(msg.get("message_id") or msg.get("id") or ""),
+            "source_id":       f"{msg.get('type')}:{msg.get('id')}" if source_type == "reddit" else str(msg.get("message_id") or msg.get("id") or ""),
             "game_id":         int(msg.get("game_id", 0)),
             "text":            msg.get("text", ""),
             "timestamp":       int(msg.get("timestamp", 0)),
@@ -722,8 +722,6 @@ class Pipeline:
         if msg.get("context"):
             base["context_json"] = json.dumps(msg["context"])
 
-        if source_type == "reddit":
-            source_id = f"{msg.get('type')}:{msg.get('id')}"
           
         if source_type == "discord":
             base.update({
