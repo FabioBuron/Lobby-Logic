@@ -217,6 +217,7 @@ class MessagePublisher:
             # Útil para diagnosticar pérdidas parciales: si los mensajes ya estaban
             # marcados como sent en SQLite, este log indica cuántos se han perdido.
             logger.exception(f"Error publicando {count} mensajes en Redis: {e}")
+            raise
 
 
 def make_redis_client(url: str) -> redis.Redis:
