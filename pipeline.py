@@ -680,8 +680,8 @@ class Pipeline:
 
                 self._batch_buffer.clear()
             except Exception as exc:
-                logger.error("Falló el envío a Convex")
-                # No limpiar buffer en produccion; fallar o reintentar.
+                logger.error("Error enviando a Convex (%d mensajes NO enviados): %s", len(items), exc,)
+                # No limpiar buffer: se reintentará.
         else:
             # Modo dry-run: loguear resumen sin enviar
             for pm in self._batch_buffer:
