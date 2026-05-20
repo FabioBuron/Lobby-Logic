@@ -178,7 +178,12 @@ class ProcessedMessage:
     low_confidence: bool = False
     pipeline_phase: int = 6      # 6 = completado
 
-
+# ─────────────────────────────────────────────────────────────────────────────
+# Clase helper
+# ─────────────────────────────────────────────────────────────────────────────
+def _drop_none(d: dict) -> dict:
+    """Elimina claves con valor None para que Convex no reciba null en campos opcionales."""
+    return {k: v for k, v in d.items() if v is not None}
 # ─────────────────────────────────────────────────────────────────────────────
 # Clase principal del pipeline
 # ─────────────────────────────────────────────────────────────────────────────
@@ -745,7 +750,7 @@ class Pipeline:
                 "score":           msg.get("score"),
             })
 
-        return base
+        return _drop_none(base)
 
     def _build_convex_chunks(self, chunks: list[Chunk], game_id: int) -> list[dict]:
         """
