@@ -226,6 +226,7 @@ class MessagePublisher:
             # [V4#5] Loguear cuántos se intentaron enviar para diagnóstico
             # de pérdidas parciales (los mensajes ya están sent en SQLite).
             logger.exception(f"Error publicando {count} mensajes en Redis: {e}")
+            raise
 
 
 def make_redis_client(url: str) -> redis.Redis:
@@ -418,11 +419,7 @@ class SteamMonitor:
 
         if state.get("_is_initial"):
             self._update_state(app_id, now, state["last_review_utc"])
-
-        # [V4#4] Acumulamos los mensajes y los publicamos en finally para
-        # garantizar que se envían aunque falle algo posterior (igual que Reddit).
-        messages: list[SteamMessage] = []
-
+          
         try:
             new_reviews = self.fetcher.fetch_new_reviews(
                 app_id=app_id, since_utc=state["last_review_utc"],
@@ -437,19 +434,29 @@ class SteamMonitor:
             unsent_ids = self._filter_unsent(new_reviews, app_id)
             unsent = [r for r in new_reviews if r["id"] in unsent_ids]
 
-            if unsent:
-                messages.extend(
-                    SteamMessage(
-                        type="review", game_id=game_id, app_id=app_id,
-                        id=r["id"], recommended=r["recommended"], text=r["text"],
-                        hours_played=r["hours_played"], score=r["score"],
-                        timestamp=r["timestamp"], fetched_at=now,
-                        url=r["url"], language=r["language"],
-                        early_access=r["early_access"],
-                    )
-                    for r in unsent
+            messages = [
+                SteamMessage(
+                    type="review",
+                    game_id=game_id,
+                    app_id=app_id,
+                    id=r["id"],
+                    recommended=r["recommended"],
+                    text=r["text"],
+                    hours_played=r["hours_played"],
+                    score=r["score"],
+                    timestamp=r["timestamp"],
+                    fetched_at=now,
+                    url=r["url"],
+                    language=r["language"],
+                    early_access=r["early_access"],
                 )
-
+                for r in unsent
+            ]
+            # Si Redis falla, lanza excepción y NO marcamos sent ni avanzamos cursor.
+            self.publisher.publish_many(messages)
+                
+            if unsent:
+                self._mark_sent(unsent, app_id)
             # [BUG#6] Cursor con suelo: filtra timestamps=0 y no retrocede
             valid_utcs = [r["timestamp"] for r in new_reviews if r["timestamp"] > 0]
             latest_utc = max(valid_utcs) if valid_utcs else state["last_review_utc"]
