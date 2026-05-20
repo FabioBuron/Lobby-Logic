@@ -477,7 +477,9 @@ class SubredditMonitor:
             self._update_state(game_id, subreddit, now, state["last_post_utc"])
 
         messages: list[RedditMessage] = []
+        comments_to_mark: list[tuple[str, list[dict]]] = []
 
+        
         try:
             new_posts = self.post_fetcher.fetch_new_posts(
                 subreddit, since_utc=state["last_post_utc"]
@@ -507,9 +509,16 @@ class SubredditMonitor:
                     _safe_int(post.get("created_utc"), default=now),
                     post_text
                 )
-                messages.extend(
-                    self._process_comments(post_id, post_text, game_id, post_url, now)
+                comment_messages, unsent_comments = self._process_comments(
+                    post_id,
+                    post_text,
+                    game_id,
+                    post_url,
+                    now,
                 )
+                messages.extend(comment_messages)
+                if unsent_comments:
+                    comments_to_mark.append((post_id, unsent_comments))
 
             active_posts = self._get_active_posts(subreddit)
             new_post_ids = {p["id"] for p in new_posts if p.get("id")}
@@ -517,13 +526,22 @@ class SubredditMonitor:
                 if post["id"] in new_post_ids:
                     continue
                 post_url = f"https://reddit.com/r/{subreddit}/comments/{post['id']}/"
-                messages.extend(
-                    self._process_comments(
-                        post["id"], post["post_text"], game_id, post_url, now
-                    )
+                comment_messages, unsent_comments = self._process_comments(
+                    post["id"],
+                    post["post_text"],
+                    game_id,
+                    post_url,
+                    now,
                 )
+                messages.extend(comment_messages)
+                if unsent_comments:
+                    comments_to_mark.append((post["id"], unsent_comments))
+            # Si Redis falla, lanza excepción y NO marcamos comments ni avanzamos cursor.
+            self.publisher.publish_many(messages)
 
-            # [BUG#5] Cursor con suelo en last_post_utc para evitar retroceso
+            for post_id, comments in comments_to_mark:
+                self._mark_sent(comments, post_id)
+                  
             valid_utcs = [
                 _safe_int(p.get("created_utc"))
                 for p in new_posts
@@ -533,17 +551,14 @@ class SubredditMonitor:
             self._update_state(game_id, subreddit, now, latest_utc)
 
         finally:
-            # [BUG#4] Publicar siempre lo que se haya construido, aunque falle algo
             self.publisher.publish_many(messages)
 
     def _process_comments(self, post_id, post_text, game_id, post_url, now):
         all_comments = self.comment_fetcher.fetch_comments(post_id, post_text)
         unsent_ids = self._filter_unsent(all_comments)
         unsent = [c for c in all_comments if c["id"] in unsent_ids]
-        if not unsent:
-            return []
-        self._mark_sent(unsent, post_id)
-        return [
+      
+        messages = [
             RedditMessage(
                 type="comment", game_id=game_id, id=c["id"],
                 parent_id=c["parent_id"], text=c["text"],
@@ -552,7 +567,8 @@ class SubredditMonitor:
             )
             for c in unsent
         ]
-
+        return messages, unsent
+    
     @staticmethod
     def _build_post_url(post, subreddit, post_id):
         permalink = post.get("permalink", "")
