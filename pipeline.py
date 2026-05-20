@@ -761,7 +761,6 @@ class Pipeline:
                 "confidence_scores":  c.confidence_scores,
                 "cache_hit":          c.cache_hit,
                 "embedding_method":   c.embedding_method,
-                "game_id":            game_id,           # necesario para vectorSearch filtrado
             }
             for i, c in enumerate(chunks)
         ]
