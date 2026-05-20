@@ -420,47 +420,47 @@ class SteamMonitor:
         if state.get("_is_initial"):
             self._update_state(app_id, now, state["last_review_utc"])
           
-        try:
-            new_reviews = self.fetcher.fetch_new_reviews(
-                app_id=app_id, since_utc=state["last_review_utc"],
-                language=STEAM_LANGUAGE,
+
+        new_reviews = self.fetcher.fetch_new_reviews(
+            app_id=app_id, since_utc=state["last_review_utc"],
+            language=STEAM_LANGUAGE,
+        )
+        logger.info(f"game_id={game_id} app_id={app_id}: {len(new_reviews)} reviews nuevas")
+
+        if not new_reviews:
+            self._update_state(app_id, now, state["last_review_utc"])
+            return
+
+        unsent_ids = self._filter_unsent(new_reviews, app_id)
+        unsent = [r for r in new_reviews if r["id"] in unsent_ids]
+
+        messages = [
+            SteamMessage(
+                type="review",
+                game_id=game_id,
+                app_id=app_id,
+                id=r["id"],
+                recommended=r["recommended"],
+                text=r["text"],
+                hours_played=r["hours_played"],
+                score=r["score"],
+                timestamp=r["timestamp"],
+                fetched_at=now,
+                url=r["url"],
+                language=r["language"],
+                early_access=r["early_access"],
             )
-            logger.info(f"game_id={game_id} app_id={app_id}: {len(new_reviews)} reviews nuevas")
-
-            if not new_reviews:
-                self._update_state(app_id, now, state["last_review_utc"])
-                return
-
-            unsent_ids = self._filter_unsent(new_reviews, app_id)
-            unsent = [r for r in new_reviews if r["id"] in unsent_ids]
-
-            messages = [
-                SteamMessage(
-                    type="review",
-                    game_id=game_id,
-                    app_id=app_id,
-                    id=r["id"],
-                    recommended=r["recommended"],
-                    text=r["text"],
-                    hours_played=r["hours_played"],
-                    score=r["score"],
-                    timestamp=r["timestamp"],
-                    fetched_at=now,
-                    url=r["url"],
-                    language=r["language"],
-                    early_access=r["early_access"],
-                )
-                for r in unsent
-            ]
-            # Si Redis falla, lanza excepción y NO marcamos sent ni avanzamos cursor.
-            self.publisher.publish_many(messages)
+            for r in unsent
+        ]
+        # Si Redis falla, lanza excepción y NO marcamos sent ni avanzamos cursor.
+        self.publisher.publish_many(messages)
                 
-            if unsent:
-                self._mark_sent(unsent, app_id)
-            # [BUG#6] Cursor con suelo: filtra timestamps=0 y no retrocede
-            valid_utcs = [r["timestamp"] for r in new_reviews if r["timestamp"] > 0]
-            latest_utc = max(valid_utcs) if valid_utcs else state["last_review_utc"]
-            self._update_state(app_id, now, latest_utc)
+        if unsent:
+            self._mark_sent(unsent, app_id)
+        # [BUG#6] Cursor con suelo: filtra timestamps=0 y no retrocede
+        valid_utcs = [r["timestamp"] for r in new_reviews if r["timestamp"] > 0]
+        latest_utc = max(valid_utcs) if valid_utcs else state["last_review_utc"]
+        self._update_state(app_id, now, latest_utc)
 
 
 
