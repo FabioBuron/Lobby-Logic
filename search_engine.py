@@ -82,11 +82,14 @@ app.add_middleware(
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    if request.url.path == "/health":
-        return await call_next(request)
-    key = request.headers.get("X-API-Key", "")
-    if API_SECRET and key != API_SECRET:
-        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    if ENV == "production" and not API_SECRET:
+        logger.critical("API_SECRET obligatorio en produccion")
+        sys.exit(1)
+    if request.url.path != "/health":
+        key = request.headers.get("X-API-Key", "")
+        if key != API_SECRET:
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    
     return await call_next(request)
 
 
