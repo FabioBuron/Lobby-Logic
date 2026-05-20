@@ -97,7 +97,6 @@ QDRANT_COLLECTION       = os.getenv("QDRANT_COLLECTION", "chunks")
 QDRANT_SCORE_THRESHOLD  = float(os.getenv("QDRANT_SCORE_THRESHOLD", "0.95"))
 
 CONVEX_URL              = os.getenv("CONVEX_URL", "")
-CONVEX_DEPLOY_       = os.getenv("CONVEX_DEPLOY_", "")
 CONVEX_SITE_URL         = os.getenv("CONVEX_SITE_URL", "")
 
 
@@ -228,7 +227,7 @@ class Pipeline:
         logger.info("Qdrant: OK (colección '%s' encontrada)", QDRANT_COLLECTION)
 
         # HTTP client para Convex
-        if not CONVEX_SITE_URL or not CONVEX_DEPLOY_:
+        if not CONVEX_SITE_URL:
             logger.warning(
                 "CONVEX_SITE_URL o CONVEX_DEPLOY_ vacíos — "
                 "los datos procesados NO se enviarán a Convex."
@@ -668,18 +667,15 @@ class Pipeline:
 
         logger.info("Enviando batch de %d mensajes a Convex...", len(items))
 
-        if CONVEX_SITE_URL and CONVEX_DEPLOY_:
+        if CONVEX_SITE_URL:
             try:
                 result = self._send_to_convex(items)
                 logger.info("Convex batch OK (%d mensajes)", len(items))
 
                 self._batch_buffer.clear()
             except Exception as exc:
-                logger.error(
-                    "Error enviando a Convex (%d mensajes NO enviados): %s",
-                    len(items), exc,
-                )
-                # No llamamos a .clear() — los mensajes se reintentarán
+                logger.error("CONVEX_SITE_URL vacio: no se puede enviar a Convex"
+                # No limpiar buffer en produccion; fallar o reintentar.
         else:
             # Modo dry-run: loguear resumen sin enviar
             for pm in self._batch_buffer:
