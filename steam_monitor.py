@@ -438,7 +438,6 @@ class SteamMonitor:
             unsent = [r for r in new_reviews if r["id"] in unsent_ids]
 
             if unsent:
-                self._mark_sent(unsent, app_id)
                 messages.extend(
                     SteamMessage(
                         type="review", game_id=game_id, app_id=app_id,
@@ -459,6 +458,7 @@ class SteamMonitor:
         finally:
             # [V4#4] Publicar siempre lo construido aunque haya excepciones.
             self.publisher.publish_many(messages)
+            self._mark_sent(unsent, app_id)
 
     # ── SQLite ───────────────────────────────────────────────────
 
