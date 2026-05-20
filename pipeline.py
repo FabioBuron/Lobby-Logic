@@ -36,6 +36,7 @@ Variables de entorno (.env.pipeline):
   THRESHOLD_APPRECIATION    0.74
   THRESHOLD_PERFORMANCE     0.67
   THRESHOLD_JUNK            0.79
+  API_SECRET
 """
 
 from __future__ import annotations
@@ -78,7 +79,7 @@ logger = logging.getLogger("pipeline")
 
 load_dotenv(os.getenv("ENV_FILE", ".env.pipeline"))
 
-INGEST_API_KEY          = os.getenv("INGEST_API_KEY", "")
+API_SECRET          = os.getenv("API_SECRET", "")
 
 REDIS_URL               = os.getenv("REDIS_URL", "redis://localhost:6379")
 REDIS_QUEUES_RAW        = os.getenv("REDIS_QUEUES", "discord:messages,steam:messages,reddit:messages")
@@ -776,14 +777,14 @@ class Pipeline:
     def _send_to_convex(self, items: list) -> dict:
         """
         Envía el batch al httpAction POST /ingest en CONVEX_SITE_URL.
-        El httpAction autentica con INGEST_API_KEY en el header y llama internamente
+        El httpAction autentica con API_SECRET en el header y llama internamente
         a insertBatchInternal y checkAlertsInternal.
         """
         url = f"{CONVEX_SITE_URL.rstrip('/')}/ingest"
         resp = self.http_client.post(
             url,
             headers={
-                "X-API-Key": INGEST_API_KEY,
+                "X-API-Key": API_SECRET,
                 "Content-Type": "application/json",
             },
             json={"messages": items},
