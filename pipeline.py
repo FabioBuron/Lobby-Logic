@@ -680,7 +680,7 @@ class Pipeline:
 
                 self._batch_buffer.clear()
             except Exception as exc:
-                logger.error("CONVEX_SITE_URL vacio: no se puede enviar a Convex")
+                logger.error("Falló el envío a Convex")
                 # No limpiar buffer en produccion; fallar o reintentar.
         else:
             # Modo dry-run: loguear resumen sin enviar
