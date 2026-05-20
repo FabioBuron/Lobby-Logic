@@ -531,13 +531,20 @@ class SteamMonitor:
 
     def add_game(self, game_id, app_id, start_hour: int = 9):
         with self.db.transaction() as c:
-            cur = c.execute(
-                "INSERT OR IGNORE INTO games (game_id, app_id, start_hour) VALUES (?,?,?)",
+            c.execute(
+                 """
+                 INSERT INTO games (game_id, app_id, active, start_hour)
+                 VALUES (?, ?, 1, ?)
+                 ON CONFLICT(game_id, app_id) DO UPDATE SET
+                 active = 1,
+                 start_hour = excluded.start_hour
+                 """,
                 (game_id, app_id, start_hour)
             )
-            inserted = cur.rowcount > 0
-        if inserted: logger.info(f"Registrado: game_id={game_id} → app_id={app_id} start_hour={start_hour}")
-        return inserted
+        logger.info(
+        f"Registrado/reactivado: game_id={game_id} -> app_id={app_id} start_hour={start_hour}"
+        )    
+        return True
 
     def remove_game(self, game_id, app_id):
         with self.db.transaction() as c:
