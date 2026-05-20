@@ -495,15 +495,15 @@ class SubredditMonitor:
             post_text = f"{title} {selftext}".strip()
             post_url  = self._build_post_url(post, subreddit, post_id)
 
-             messages.append(RedditMessage(
+            messages.append(RedditMessage(
                 type="post", game_id=game_id, id=post_id,
                 parent_id=None, text=post_text,
                 score=_safe_int(post.get("score"), default=0),
                 timestamp=_safe_int(post.get("created_utc"), default=now),
-                 fetched_at=now, url=post_url, context=[]
+                fetched_at=now, url=post_url, context=[]
             ))
 
-                # [BUG#7] ON CONFLICT DO UPDATE para actualizar post_text
+            # [BUG#7] ON CONFLICT DO UPDATE para actualizar post_text
             self._register_active_post(
                 post_id, subreddit, game_id,
                 _safe_int(post.get("created_utc"), default=now),
