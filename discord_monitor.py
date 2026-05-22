@@ -779,6 +779,7 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         if affected == 0:
             raise HTTPException(404, f"No hay canales para game_id={game_id}")
         return {"game_id": game_id, "active": body.active, "channels_affected": affected}
+    return app
 
 
 # ─────────────────────────────────────────────────────────────────
