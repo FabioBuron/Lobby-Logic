@@ -102,6 +102,7 @@ CONVEX_SITE_URL         = os.getenv("CONVEX_SITE_URL", "")
 
 BATCH_SIZE              = int(os.getenv("BATCH_SIZE", "20"))
 LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.6"))
+MAX_LABELS_PER_CHUNK = int(os.getenv("MAX_LABELS_PER_CHUNK", "3"))
 
 # Umbrales por etiqueta optimizados en validación (F1 máximo por clase)
 # Reemplaza el umbral global 0.5 — cada etiqueta tiene su distribución propia
@@ -614,10 +615,14 @@ class Pipeline:
             prob_row = probs[idx_in_miss]
 
             confidence_scores = {label: round(prob_row[j], 4) for j, label in enumerate(LABEL_NAMES)}
-            active_labels = [
-                label for j, label in enumerate(LABEL_NAMES)
-                if prob_row[j] >= MMBERT_THRESHOLDS[label]
-            ]
+            active_labels = sorted(
+                [
+                    (label, prob_row[j]) for j, label in enumerate(LABEL_NAMES)
+                    if prob_row[j] >= MMBERT_THRESHOLDS[label]
+                ],
+                key=lambda x: x[1], reverse=True
+            )
+            active_labels = [label for label, _ in active_labels[:MAX_LABELS_PER_CHUNK]]
 
             chunk.labels            = active_labels
             chunk.confidence_scores = confidence_scores
