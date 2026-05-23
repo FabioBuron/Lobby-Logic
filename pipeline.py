@@ -501,7 +501,7 @@ class Pipeline:
             # tok_end > 0 excluye tokens especiales [CLS]/[PAD] con offset (0, 0).
             mask = [
                 i for i, (tok_start, tok_end) in enumerate(offsets)
-                if tok_start >= sent_start and tok_end <= sent_end and tok_end > 0
+                if tok_start >= max(0, sent_start - 1) and tok_end <= sent_end and tok_end > 0
             ]
             if not mask:
                 continue
