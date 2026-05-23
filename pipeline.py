@@ -572,12 +572,12 @@ class Pipeline:
 
         # Fase 4 — Búsqueda en caché Qdrant
         for i, chunk in enumerate(chunks):
-            results = self.qdrant_client.search(
+            results = self.qdrant_client.query_points(
                 collection_name=QDRANT_COLLECTION,
-                query_vector=chunk.vector,
+                query=chunk.vector,
                 limit=1,
                 score_threshold=QDRANT_SCORE_THRESHOLD,
-            )
+            ).points
             if results:
                 # HIT — copiar etiquetas de la caché
                 payload = results[0].payload or {}
