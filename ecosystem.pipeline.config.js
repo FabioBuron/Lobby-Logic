@@ -14,8 +14,9 @@ module.exports = {
       error_file: './logs/motor-pipeline.err.log',
       merge_logs: true,
       env: {
-      CORS_ORIGINS: "https://www.lobbylogic.qzz.io",
-      ENV: "production",
+        CORS_ORIGINS: "https://www.lobbylogic.qzz.io",
+        ENV: "production",
+        LD_PRELOAD: "/home/ubuntu/lobby-logic/venv/lib/python3.10/site-packages/scikit_learn.libs/libgomp-947d5fa1.so.1.0.0",
       }
     },
   ],

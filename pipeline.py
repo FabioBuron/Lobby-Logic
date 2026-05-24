@@ -107,16 +107,16 @@ MAX_LABELS_PER_CHUNK = int(os.getenv("MAX_LABELS_PER_CHUNK", "3"))
 # Umbrales por etiqueta optimizados en validación (F1 máximo por clase)
 # Reemplaza el umbral global 0.5 — cada etiqueta tiene su distribución propia
 MMBERT_THRESHOLDS: dict[str, float] = {
-    "Bug":          float(os.getenv("THRESHOLD_BUG",          "0.64")),
-    "Balance":      float(os.getenv("THRESHOLD_BALANCE",       "0.47")),
-    "Criticism":    float(os.getenv("THRESHOLD_CRITICISM",     "0.56")),
-    "Suggestion":   float(os.getenv("THRESHOLD_SUGGESTION",    "0.51")),
-    "Appreciation": float(os.getenv("THRESHOLD_APPRECIATION",  "0.74")),
-    "Performance":  float(os.getenv("THRESHOLD_PERFORMANCE",   "0.67")),
-    "Junk":         float(os.getenv("THRESHOLD_JUNK",          "0.79")),
+    "bug": float(os.getenv("THRESHOLD_BUG",          "0.64")),
+    "balance": float(os.getenv("THRESHOLD_BALANCE",       "0.47")),
+    "criticism": float(os.getenv("THRESHOLD_CRITICISM",     "0.56")),
+    "suggestion": float(os.getenv("THRESHOLD_SUGGESTION",    "0.51")),
+    "appreciation": float(os.getenv("THRESHOLD_APPRECIATION",  "0.74")),
+    "performance": float(os.getenv("THRESHOLD_PERFORMANCE",   "0.67")),
+    "junk": float(os.getenv("THRESHOLD_JUNK",          "0.79")),
 }
 
-LABEL_NAMES = ["Bug", "Balance", "Criticism", "Suggestion", "Appreciation", "Performance", "Junk"]
+LABEL_NAMES = ["bug", "balance", "criticism", "suggestion", "appreciation", "performance", "junk"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Firewall: datos de la Fase 1
