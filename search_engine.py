@@ -29,6 +29,10 @@ from optimum.onnxruntime import ORTModelForFeatureExtraction
 from pydantic import BaseModel
 from transformers import AutoTokenizer
 
+import numpy as np
+from sklearn.cluster import DBSCAN
+from sklearn.preprocessing import normalize as sk_normalize
+
 # ─────────────────────────────────────────────────────────────────
 # Config
 # ─────────────────────────────────────────────────────────────────
@@ -39,6 +43,7 @@ GEMMA_ONNX_PATH = os.getenv("GEMMA_ONNX_PATH", "./models/gemma_onnx")
 API_HOST        = os.getenv("API_HOST", "127.0.0.1")
 API_PORT        = int(os.getenv("API_PORT", "8003"))
 API_SECRET      = os.getenv("API_SECRET", "")
+DBSCAN_EPS      = float(os.getenv("DBSCAN_EPS", "0.18"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -163,6 +168,90 @@ def embed(body: SearchRequest):
         game_id=body.game_id,
     )
 
+
+class ClusterRequest(BaseModel):
+    chunks: list[dict]          # [{id, chunk_text, message_id, labels, embedding}]
+    eps: float = DBSCAN_EPS     # radio DBSCAN — configurable via DBSCAN_EPS en .env.search
+    min_samples: int = 3        # mínimo de puntos para formar cluster
+    max_clusters: int = 10      # limitar output
+
+class ClusterResponse(BaseModel):
+    clusters: list[dict]
+
+@app.post("/cluster", response_model=ClusterResponse)
+def cluster(body: ClusterRequest):
+    """
+    Recibe chunks con embeddings, corre DBSCAN en espacio coseno,
+    devuelve clusters ordenados por tamaño descendente.
+    """
+    if len(body.chunks) < body.min_samples:
+        return ClusterResponse(clusters=[])
+
+    # Matriz numpy (N, 768)
+    ids      = [c["id"] for c in body.chunks]
+    texts    = [c["chunk_text"] for c in body.chunks]
+    msg_ids  = [c["message_id"] for c in body.chunks]
+    labels_l = [c["labels"] for c in body.chunks]
+    X = np.array([c["embedding"] for c in body.chunks], dtype=np.float32)
+
+    # Normalizar a norma 1 — distancia euclidiana = distancia coseno
+    X = sk_normalize(X, norm="l2")
+
+    # DBSCAN con métrica euclidiana sobre vectores normalizados
+    # eps=0.18 ≈ similitud coseno > 0.82 (1 - 0.18 = 0.82)
+    db = DBSCAN(eps=body.eps, min_samples=body.min_samples, metric="euclidean", n_jobs=1)
+    db.fit(X)
+    cluster_labels = db.labels_  # -1 = ruido (no pertenece a ningún cluster)
+
+    # Agrupar índices por cluster
+    cluster_map: dict[int, list[int]] = {}
+    for idx, label in enumerate(cluster_labels):
+        if label == -1:
+            continue
+        cluster_map.setdefault(label, []).append(idx)
+
+    # Ordenar por tamaño y limitar
+    sorted_clusters = sorted(cluster_map.items(), key=lambda x: len(x[1]), reverse=True)
+    sorted_clusters = sorted_clusters[:body.max_clusters]
+
+    result = []
+    for cluster_id, indices in sorted_clusters:
+        # Centroide — chunk más cercano al centro del cluster
+        vecs = X[indices]
+        centroid = vecs.mean(axis=0)
+        centroid /= np.linalg.norm(centroid)
+        similarities = vecs @ centroid
+        center_idx = indices[int(similarities.argmax())]
+
+        # Etiquetas más frecuentes del cluster
+        label_counts: dict[str, int] = {}
+        for i in indices:
+            for lbl in labels_l[i]:
+                label_counts[lbl] = label_counts.get(lbl, 0) + 1
+        top_labels = sorted(label_counts, key=label_counts.__getitem__, reverse=True)[:3]
+
+        # Top 5 ejemplos más cercanos al centroide
+        ranked = sorted(zip(indices, similarities.tolist()), key=lambda x: x[1], reverse=True)
+        examples = [
+            {
+                "id": ids[i],
+                "text": texts[i],
+                "message_id": msg_ids[i],
+                "score": round(float(s), 4),
+            }
+            for i, s in ranked[:5]
+        ]
+
+        result.append({
+            "cluster_id": int(cluster_id),
+            "size": len(indices),
+            "centroid_text": texts[center_idx],
+            "labels": top_labels,
+            "examples": examples,
+        })
+
+    logger.info("DBSCAN OK — %d chunks → %d clusters", len(body.chunks), len(result))
+    return ClusterResponse(clusters=result)
 
 # ─────────────────────────────────────────────────────────────────
 # Entry point
