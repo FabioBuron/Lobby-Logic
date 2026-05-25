@@ -114,9 +114,10 @@ MMBERT_THRESHOLDS: dict[str, float] = {
     "appreciation": float(os.getenv("THRESHOLD_APPRECIATION",  "0.74")),
     "performance": float(os.getenv("THRESHOLD_PERFORMANCE",   "0.67")),
     "junk": float(os.getenv("THRESHOLD_JUNK",          "0.79")),
+    "generic":    float(os.getenv("THRESHOLD_GENERIC",   "0.65")),
 }
 
-LABEL_NAMES = ["bug", "balance", "criticism", "suggestion", "appreciation", "performance", "junk"]
+LABEL_NAMES = ["bug", "balance", "criticism", "suggestion", "appreciation", "performance", "junk", "generic"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Firewall: datos de la Fase 1
