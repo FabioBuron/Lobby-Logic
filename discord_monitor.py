@@ -642,39 +642,47 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         )
         return {"invite_url": url}
 
-    @app.get("/servers")
-    def list_servers(game_id: int | None = None):
-        """
-        Si se pasa game_id, devuelve solo los guilds que tienen canales
-        monitorizados activos para ese juego.
-        Sin game_id, devuelve todos (uso interno / admin).
-        """
-        if game_id is not None:
-            # Obtener guild_ids con canales activos para este juego
-            channels = db.list_channels()
-            allowed_guilds = {
-                ch["guild_id"]
-                for ch in channels
-                if ch["game_id"] == game_id and ch["active"]
-            }
-            guilds = [g for g in bot.guilds if str(g.id) in allowed_guilds]
-        else:
-            guilds = bot.guilds
+    @app.get("/servers")                                                                                                                       
+    def list_servers(game_id: int | None = None):                                                                                              
+        """                                                                                                                                    
+        Si se pasa game_id, devuelve solo los guilds que tienen canales                                                                        
+        monitorizados activos para ese juego.                                                                                                  
+        Si es la primera vinculación (no hay canales activos aún), devuelve todos.                                                             
+        """                                                                                                                                    
+        if game_id is not None:                                                                                                                
+            # Obtener guild_ids con canales activos para este juego                                                                            
+            channels = db.list_channels()                                                                                                      
+            allowed_guilds = {                                                                                                                 
+                ch["guild_id"]                                                                                                                 
+                for ch in channels                                                                                                             
+                if ch["game_id"] == game_id and ch["active"]                                                                                   
+            }                                                                                                                                  
+            # SOLUCIÓN: Si no hay canales en la BD para este juego, permitimos seleccionar cualquiera                                          
+            if not allowed_guilds:                                                                                                             
+                guilds = bot.guilds                                                                                                            
+            else:                                                                                                                              
+                guilds = [g for g in bot.guilds if str(g.id) in allowed_guilds]                                                                
+        else:                                                                                                                                  
+            guilds = bot.guilds                                                                                                                
+                                                                                                                                                   
+        return [                                                                                                                               
+            {                                                                                                                                  
+                "guild_id":     str(g.id),                                                                                                     
+                "name":         g.name,                                                                                                        
+                "icon":         str(g.icon) if g.icon else None,                                                                               
+                "member_count": g.member_count,                                                                                                
+            }                                                                                                                                  
+            for g in guilds                                                                                                                    
+        ]                                            
 
-        return [
-            {
-                "guild_id":     str(g.id),
-                "name":         g.name,
-                "icon":         str(g.icon) if g.icon else None,
-                "member_count": g.member_count,
-            }
-            for g in guilds
-        ]
-
-    @app.get("/servers/{guild_id}/channels")
-    def list_guild_channels(guild_id: str):
-        guild = bot.get_guild(int(guild_id))
-        if not guild:
+    @app.get("/servers/{guild_id}/channels")                                                                                                   
+    def list_guild_channels(guild_id: str):                                                                                                    
+        # Intentar de la caché síncrona y, si no, buscar en la lista de guilds cargados                                                        
+        guild = bot.get_guild(int(guild_id))                                                                                                   
+        if not guild:                                                                                                                          
+            guild = next((g for g in bot.guilds if g.id == int(guild_id)), None)                                                               
+                                                                                                                                                   
+        if not guild:                                                                                                                          
             raise HTTPException(404, f"Servidor {guild_id} no encontrado")
         monitored = {
             ch["channel_id"]: ch
