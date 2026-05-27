@@ -7,3 +7,5 @@ models/
 logs/
 __pycache__/
 test_modelos.py
+venv-pipeline/
+
