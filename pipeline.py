@@ -27,7 +27,7 @@ Variables de entorno (.env.pipeline):
   CONVEX_URL                https://TU_DEPLOYMENT.convex.cloud
   CONVEX_SITE_URL     = os.getenv("CONVEX_SITE_URL", "")
   BATCH_SIZE                5
-  LOW_CONFIDENCE_THRESHOLD  0.6
+  LOW_CONFIDENCE_THRESHOLD  0.46
   THRESHOLD_BUG             0.77
   THRESHOLD_BALANCE         0.61
   THRESHOLD_CRITICISM       0.47
@@ -102,7 +102,7 @@ CONVEX_SITE_URL         = os.getenv("CONVEX_SITE_URL", "")
 
 
 BATCH_SIZE              = int(os.getenv("BATCH_SIZE", "5"))
-LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.6"))
+LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.46"))
 MAX_LABELS_PER_CHUNK = int(os.getenv("MAX_LABELS_PER_CHUNK", "3"))
 
 # Umbrales por etiqueta optimizados en validación (F1 máximo por clase)
