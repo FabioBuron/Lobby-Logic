@@ -155,8 +155,16 @@ class RedditClient:
     def __init__(self, delay: float = 2.5, max_retries: int = 3):
         self.delay = delay
         self.max_retries = max_retries
-        self.session = requests.Session()
-        self.session.headers["User-Agent"] = "SubredditMonitor/1.0"
+        self.session = requests.Session()                                            
+        self.session.headers.update({                                                
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
+36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",                                
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,        
+image/avif,image/webp,image/apng,*/*;q=0.8",                                           
+            "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",                            
+            "Connection": "keep-alive",                                              
+            "Upgrade-Insecure-Requests": "1"                                         
+        })
         # [V4#10] Pool reducido a 1 conexión: trabajamos con un solo dominio
         # secuencialmente, no necesitamos el pool de 10 por defecto.
         adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=1)
