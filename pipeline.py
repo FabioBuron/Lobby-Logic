@@ -23,18 +23,19 @@ Variables de entorno (.env.pipeline):
   SPACY_MODEL               en_core_web_sm
   QDRANT_URL                http://localhost:6333
   QDRANT_COLLECTION         chunks
-  QDRANT_SCORE_THRESHOLD    0.95
+  QDRANT_SCORE_THRESHOLD    0.88
   CONVEX_URL                https://TU_DEPLOYMENT.convex.cloud
   CONVEX_SITE_URL     = os.getenv("CONVEX_SITE_URL", "")
-  BATCH_SIZE                20
+  BATCH_SIZE                5
   LOW_CONFIDENCE_THRESHOLD  0.6
-  THRESHOLD_BUG             0.64
-  THRESHOLD_BALANCE         0.47
-  THRESHOLD_CRITICISM       0.56
-  THRESHOLD_SUGGESTION      0.51
-  THRESHOLD_APPRECIATION    0.74
-  THRESHOLD_PERFORMANCE     0.67
-  THRESHOLD_JUNK            0.79
+  THRESHOLD_BUG             0.77
+  THRESHOLD_BALANCE         0.61
+  THRESHOLD_CRITICISM       0.47
+  THRESHOLD_SUGGESTION      0.54
+  THRESHOLD_APPRECIATION    0.78
+  THRESHOLD_PERFORMANCE     0.76
+  THRESHOLD_JUNK            0.68
+  THRESHOLD_GENERIC         0.65
   API_SECRET
 """
 
@@ -94,26 +95,26 @@ SPACY_MODEL             = os.getenv("SPACY_MODEL", "xx_sent_ud_sm")
 
 QDRANT_URL              = os.getenv("QDRANT_URL", "http://localhost:6333")
 QDRANT_COLLECTION       = os.getenv("QDRANT_COLLECTION", "chunks")
-QDRANT_SCORE_THRESHOLD  = float(os.getenv("QDRANT_SCORE_THRESHOLD", "0.95"))
+QDRANT_SCORE_THRESHOLD  = float(os.getenv("QDRANT_SCORE_THRESHOLD", "0.88"))
 
 CONVEX_URL              = os.getenv("CONVEX_URL", "")
 CONVEX_SITE_URL         = os.getenv("CONVEX_SITE_URL", "")
 
 
-BATCH_SIZE              = int(os.getenv("BATCH_SIZE", "20"))
+BATCH_SIZE              = int(os.getenv("BATCH_SIZE", "5"))
 LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.6"))
 MAX_LABELS_PER_CHUNK = int(os.getenv("MAX_LABELS_PER_CHUNK", "3"))
 
 # Umbrales por etiqueta optimizados en validación (F1 máximo por clase)
 # Reemplaza el umbral global 0.5 — cada etiqueta tiene su distribución propia
 MMBERT_THRESHOLDS: dict[str, float] = {
-    "bug": float(os.getenv("THRESHOLD_BUG",          "0.64")),
-    "balance": float(os.getenv("THRESHOLD_BALANCE",       "0.47")),
-    "criticism": float(os.getenv("THRESHOLD_CRITICISM",     "0.56")),
-    "suggestion": float(os.getenv("THRESHOLD_SUGGESTION",    "0.51")),
-    "appreciation": float(os.getenv("THRESHOLD_APPRECIATION",  "0.74")),
-    "performance": float(os.getenv("THRESHOLD_PERFORMANCE",   "0.67")),
-    "junk": float(os.getenv("THRESHOLD_JUNK",          "0.79")),
+    "bug": float(os.getenv("THRESHOLD_BUG",          "0.77")),
+    "balance": float(os.getenv("THRESHOLD_BALANCE",       "0.61")),
+    "criticism": float(os.getenv("THRESHOLD_CRITICISM",     "0.47")),
+    "suggestion": float(os.getenv("THRESHOLD_SUGGESTION",    "0.54")),
+    "appreciation": float(os.getenv("THRESHOLD_APPRECIATION",  "0.78")),
+    "performance": float(os.getenv("THRESHOLD_PERFORMANCE",   "0.76")),
+    "junk": float(os.getenv("THRESHOLD_JUNK",          "0.68")),
     "generic":    float(os.getenv("THRESHOLD_GENERIC",   "0.65")),
 }
 
