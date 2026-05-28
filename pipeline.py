@@ -706,11 +706,22 @@ class Pipeline:
         Construye el payload para la tabla `messages` de Convex.
         Mapea los campos del dataclass del scraper al esquema Convex.
         """
+        raw_text = msg.get("text", "").strip()
+        context = msg.get("context") or []
+        # Concatena el historial de mensajes usando el delimitador robusto           
+        if context:                                                                  
+            context_texts = [c.get("text", "").strip() for c in context if c.get("text", "").strip()]                                                               
+            if context_texts:                                                        
+                final_text = "---MSG_SEP---".join(context_texts) + "---MSG_SEP---" + raw_text                                                                               
+            else:                                                                    
+                final_text = raw_text                                                
+        else:                                                                        
+            final_text = raw_text
         base = {
             "source_type":     source_type,
             "source_id":       f"{msg.get('type')}:{msg.get('id')}" if source_type == "reddit" else str(msg.get("message_id") or msg.get("id") or ""),
             "game_id":         int(msg.get("game_id", 0)),
-            "text":            msg.get("text", ""),
+            "text":            final_text,
             "timestamp":       int(msg.get("timestamp", 0)),
             "fetched_at":      int(msg.get("fetched_at", 0)),
             "low_confidence":  low_confidence,
