@@ -443,10 +443,10 @@ class Pipeline:
                 if c.get("text", "").strip()
             ]
             if context_parts:
-                parts.append(" ".join(context_parts))
+                parts.extend(context_parts)
 
         parts.append(text)
-        return " ".join(parts)
+        return "---MSG_SEP---".join(parts)
 
     # ── Fase 3 — Late Chunking ────────────────────────────────────────────────
 
@@ -464,12 +464,18 @@ class Pipeline:
         """
         # Heurística barata antes de tokenizar: ~1.3 tokens por palabra.
         # Evita tokenizar sin límite textos enormes (reviews con markdown, etc.)
+        sep = "---MSG_SEP---"
+        real_text_start = full_text.rfind(sep)
+        real_offset = (real_text_start + len(sep)) if real_text_start != -1 else 0
+        
         estimated_tokens = len(full_text.split()) * 1.3
         if estimated_tokens > 480:
-            return self._late_chunking_long(full_text)
+            chunks = self._late_chunking_long(full_text)
+        else:
+            chunks = self._late_chunking_single(full_text)
 
-        return self._late_chunking_single(full_text)
-
+        return [c for c in chunks if c.char_start >= real_offset]
+      
     def _late_chunking_single(self, text: str) -> list[Chunk]:
         """Late Chunking para un único bloque de texto (≤ 480 tokens estimados)."""
         # Tokenización con offset_mapping
@@ -708,29 +714,27 @@ class Pipeline:
         """
         raw_text = msg.get("text", "").strip()
         context = msg.get("context") or []
-        # Concatena el historial de mensajes usando el delimitador robusto           
-        if context:                                                                  
-            context_texts = [c.get("text", "").strip() for c in context if c.get("text", "").strip()]                                                               
-            if context_texts:                                                        
-                final_text = "---MSG_SEP---".join(context_texts) + "---MSG_SEP---" + raw_text                                                                               
-            else:                                                                    
-                final_text = raw_text                                                
-        else:                                                                        
-            final_text = raw_text
+
         base = {
             "source_type":     source_type,
             "source_id":       f"{msg.get('type')}:{msg.get('id')}" if source_type == "reddit" else str(msg.get("message_id") or msg.get("id") or ""),
             "game_id":         int(msg.get("game_id", 0)),
-            "text":            final_text,
+            "text":            raw_text,
             "timestamp":       int(msg.get("timestamp", 0)),
             "fetched_at":      int(msg.get("fetched_at", 0)),
             "low_confidence":  low_confidence,
             "pipeline_phase":  6,
         }
-        
-        # Campos opcionales según fuente
-        if msg.get("context"):
-            base["context_json"] = json.dumps(msg["context"])
+
+        if context:
+            context_strings = [
+                c.get("text", "").strip()
+                for c in context
+                if c.get("text", "").strip()
+            ]
+            if context_strings:
+                base["context"] = context_strings
+
 
           
         if source_type == "discord":
