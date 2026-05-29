@@ -120,6 +120,18 @@ MMBERT_THRESHOLDS: dict[str, float] = {
 
 LABEL_NAMES = ["bug", "balance", "criticism", "suggestion", "appreciation", "performance", "junk", "generic"]
 
+LABEL_MAP_TO_CONVEX = {
+    "bug": "Bug",
+    "balance": "Balance",
+    "criticism": "Criticism",
+    "suggestion": "Suggestion",
+    "appreciation": "Appreciation",
+    "performance": "Performance",
+    "junk": "Junk",
+    "generic": "Generic"
+}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Firewall: datos de la Fase 1
 # ─────────────────────────────────────────────────────────────────────────────
@@ -622,10 +634,13 @@ class Pipeline:
             chunk = chunks[chunk_idx]
             prob_row = probs[idx_in_miss]
 
-            confidence_scores = {label: round(prob_row[j], 4) for j, label in enumerate(LABEL_NAMES)}
+            confidence_scores = {
+                LABEL_MAP_TO_CONVEX[label]: round(prob_row[j], 4)
+                for j, label in enumerate(LABEL_NAMES)
+            }
             active_labels = sorted(
                 [
-                    (label, prob_row[j]) for j, label in enumerate(LABEL_NAMES)
+                    (LABEL_MAP_TO_CONVEX[label], prob_row[j]) for j, label in enumerate(LABEL_NAMES)
                     if prob_row[j] >= MMBERT_THRESHOLDS[label]
                 ],
                 key=lambda x: x[1], reverse=True
@@ -733,7 +748,7 @@ class Pipeline:
                 if c.get("text", "").strip()
             ]
             if context_strings:
-                base["context"] = context_strings
+                base["context"] = json.dumps(context_strings)
 
 
           
