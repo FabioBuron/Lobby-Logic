@@ -490,9 +490,12 @@ class Pipeline:
       
     def _late_chunking_single(self, text: str) -> list[Chunk]:
         """Late Chunking para un único bloque de texto (≤ 480 tokens estimados)."""
+        PROMPT = "title: none | text: "
+        prefixed = PROMPT + text
+        offset = len(PROMPT)  # desplazamiento de caracteres introducido por el prompt
         # Tokenización con offset_mapping
         inputs = self.gemma_tokenizer(
-            text,
+            prefixed,
             return_tensors="pt",
             return_offsets_mapping=True,
             truncation=True,
@@ -517,11 +520,14 @@ class Pipeline:
 
         chunks: list[Chunk] = []
         for sent_start, sent_end, sent_text in sentences:
+            # Desplazar los spans de oración por el prompt y excluir la región del prompt.
+            abs_start = sent_start + offset
+            abs_end   = sent_end + offset
             # Seleccionar tokens que caen dentro del span de la oración.
             # tok_end > 0 excluye tokens especiales [CLS]/[PAD] con offset (0, 0).
             mask = [
                 i for i, (tok_start, tok_end) in enumerate(offsets)
-                if tok_start >= max(0, sent_start - 1) and tok_end <= sent_end and tok_end > 0
+                if tok_start >= max(0, abs_start - 1) and tok_end <= abs_end and tok_end > offset
             ]
             if not mask:
                 continue
