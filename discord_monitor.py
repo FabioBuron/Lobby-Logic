@@ -425,6 +425,26 @@ class DiscordMonitorBot(discord.Client):
         logger.info(f"Bot conectado como: {self.user}")
         logger.info(f"Servidores: {[g.name for g in self.guilds]}")
         self.refresh_channel_cache()
+        # Pre-cargar caché de mensajes recientes tras reinicio
+        with self._cache_lock:
+            channel_ids = list(self._channel_map.keys())
+        loaded = 0
+        for cid in channel_ids:
+            try:
+                channel = self.get_channel(int(cid))
+                if channel is None:
+                    continue
+                msgs = []
+                async for msg in channel.history(limit=CONTEXT_WINDOW):
+                    if self._is_valid_context_message(msg):
+                        msgs.append(msg)
+                for msg in reversed(msgs):  # más antiguo primero
+                    self._push_recent(cid, str(msg.id), msg.content)
+                loaded += 1
+            except Exception:
+                logger.warning(f"No se pudo pre-cargar historial del canal {cid}")
+        logger.info(f"Caché pre-cargada: {loaded}/{len(channel_ids)} canales")
+
 
     async def on_message(self, message: discord.Message):
         # [V4#2] on_message NO debe hacer trabajo bloqueante.
@@ -451,6 +471,7 @@ class DiscordMonitorBot(discord.Client):
         # [V4#2] Lanzar el procesamiento como task independiente.
         # Discord puede seguir entregando mensajes mientras este task
         # construye contexto y publica en Redis.
+        self._push_recent(channel_id, str(message.id), message.content)
         asyncio.create_task(self._process_message(message, channel_id, game_id))
 
     async def _process_message(
@@ -503,11 +524,6 @@ class DiscordMonitorBot(discord.Client):
             self.publisher.publish(msg)
             logger.info(f"Publicado OK {message.id}")
 
-            # [V4#13] Añadir este mensaje al final de la caché del canal.
-            # IMPORTANTE: lo hacemos DESPUÉS de construir el contexto,
-            # para que el contexto contenga solo mensajes ANTERIORES.
-            self._push_recent(channel_id, str(message.id), message.content)
-
         except Exception:
             # [V4#2] Capturar todo: este task corre fuera de on_message
             # y una excepción no manejada aquí no se reportaría.
@@ -528,9 +544,10 @@ class DiscordMonitorBot(discord.Client):
             # Reply → sube cadena (sigue requiriendo fetch_message).
             return await self._build_reply_chain(message.channel, reply_to_id)
         else:
-            # [V4#13] Ventana → desde la caché en memoria, sin llamar a Discord.
-            return self._get_recent_context(channel_id)
-
+            ctx = self._get_recent_context(channel_id)
+            # Excluir el mensaje actual (ya fue añadido en on_message)
+            return [c for c in ctx if c["id"] != str(message.id)]
+    
     async def _build_reply_chain(
         self,
         channel: discord.TextChannel,
