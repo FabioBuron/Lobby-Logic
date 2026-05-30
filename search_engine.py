@@ -135,10 +135,10 @@ def embed(body: SearchRequest):
         raise HTTPException(status_code=422, detail="La query no puede estar vacía")
 
     query_text = body.query.strip()
-
+    prompted_query = f"task: search result | query:{query_text}"
     # Tokenizar
     inputs = tokenizer(
-        query_text,
+        prompted_query,
         return_tensors="pt",
         truncation=True,
         max_length=128,          # queries cortas — 128 es suficiente
