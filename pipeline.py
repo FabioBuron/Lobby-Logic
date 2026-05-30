@@ -458,7 +458,7 @@ class Pipeline:
                 parts.extend(context_parts)
 
         parts.append(text)
-        return "---MSG_SEP---".join(parts)
+        return "\n---MSG_SEP---\n".join(parts)
 
     # ── Fase 3 — Late Chunking ────────────────────────────────────────────────
 
@@ -476,7 +476,7 @@ class Pipeline:
         """
         # Heurística barata antes de tokenizar: ~1.3 tokens por palabra.
         # Evita tokenizar sin límite textos enormes (reviews con markdown, etc.)
-        sep = "---MSG_SEP---"
+        sep = "\n---MSG_SEP---\n"
         real_text_start = full_text.rfind(sep)
         real_offset = (real_text_start + len(sep)) if real_text_start != -1 else 0
         
@@ -515,8 +515,11 @@ class Pipeline:
         sentences = [
             (s.start_char, s.end_char, s.text.strip())
             for s in doc.sents
-            if len(s.text.strip()) > 10
+            if len(s.text.strip()) > 5
         ]
+        # Fallback: si spaCy descarta todo, usar el texto completo como chunk único
+        if not sentences and text.strip():
+            sentences = [(0, len(text), text.strip())]
 
         chunks: list[Chunk] = []
         for sent_start, sent_end, sent_text in sentences:
@@ -554,7 +557,12 @@ class Pipeline:
         El char_offset se calcula con str.find() desde la posición anterior
         para ser robusto ante separadores con más de 2 newlines consecutivos.
         """
-        paragraphs = [p.strip() for p in full_text.split("\n\n") if p.strip()]
+        # Primero extraer solo el texto real (después del último separador)
+        sep = "\n---MSG_SEP---\n"
+        last_sep = full_text.rfind(sep)
+        real_text = full_text[last_sep + len(sep):] if last_sep != -1 else full_text
+        paragraphs = [p.strip() for p in real_text.split("\n\n") if p.strip()]
+
         if not paragraphs:
             paragraphs = [full_text]
 
