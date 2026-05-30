@@ -465,6 +465,7 @@ class DiscordMonitorBot(discord.Client):
         Cualquier excepción se loguea sin afectar al event loop principal.
         """
         try:
+            logger.info(f"Procesando mensaje {message.id} canal {channel_id}")
             now = int(time.time())
 
             # Detectar si es reply
