@@ -341,7 +341,7 @@ class Pipeline:
 
         # FASE 1 — Firewall heurístico
         if not self._firewall(msg.get("text", "")):
-            logger.debug("DROP firewall: %s", message_id)
+            logger.info(f"DROP firewall: {message_id} texto: {msg.get('text', '')[:80]}")
             return
 
         # FASE 2 — Reconstrucción de contexto
