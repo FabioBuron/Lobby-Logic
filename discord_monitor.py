@@ -478,9 +478,6 @@ class DiscordMonitorBot(discord.Client):
             context = await self._build_context(
                 message, channel_id, is_reply, reply_to_id
             )
-            combined_text = MSG_SEP.join(
-                [m["text"] for m in context] + [message.content]
-            )
             channel_info = self.get_channel_info(channel_id)
             channel_name_ctx = None
             if channel_info and channel_info.get("use_name_as_context"):
@@ -492,7 +489,7 @@ class DiscordMonitorBot(discord.Client):
                 channel_id=channel_id,
                 guild_id=str(message.guild.id) if message.guild else "",
                 message_id=str(message.id),
-                text=combined_text,
+                text=message.content,
                 timestamp=int(message.created_at.timestamp()),
                 fetched_at=now,
                 has_attachments=len(message.attachments) > 0,
