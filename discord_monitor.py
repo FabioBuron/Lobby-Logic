@@ -678,21 +678,30 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         ]                                            
 
     @app.get("/servers/{guild_id}/channels")                                                                                                   
-    def list_guild_channels(guild_id: str):                                                                                                    
+    def list_guild_channels(guild_id: str, game_id: int | None = None):                                                                                                    
         # Intentar de la caché síncrona y, si no, buscar en la lista de guilds cargados                                                        
         guild = bot.get_guild(int(guild_id))                                                                                                   
         if not guild:                                                                                                                          
-            guild = next((g for g in bot.guilds if g.id == int(guild_id)), None)                                                               
-                                                                                                                                                   
-        if not guild:                                                                                                                          
-            raise HTTPException(404, f"Servidor {guild_id} no encontrado")
+            raise HTTPException(404, f"Servidor {guild_id} no encontrado")                                                               
+        # Forzar fetch fresco de canales desde la API de Discord          
+        future = asyncio.run_coroutine_threadsafe(
+            guild.fetch_channels(),
+            bot._monitor_loop
+        )
+        try:
+            all_channels = future.result(timeout=10)
+        except Exception as e:
+            raise HTTPException(502, f"Error al obtener canales de Discord: {e}")
+
         monitored = {
             ch["channel_id"]: ch
             for ch in db.list_channels_for_guild(guild_id)
-            if ch["active"]
+            if ch["active"] and (game_id is None or ch["game_id"] == game_id)
         }
         channels = []
-        for ch in guild.text_channels:
+        for ch in all_channels:
+            if not isinstance(ch, discord.TextChannel):
+                continue
             if not ch.permissions_for(guild.me).read_messages:
                 continue
             cid = str(ch.id)
