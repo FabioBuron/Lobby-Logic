@@ -499,8 +499,9 @@ class DiscordMonitorBot(discord.Client):
                 context=context,
                 channel_name=channel_name_ctx,   # None si use_name_as_context=False
             )
-
+            logger.info(f"Publicando mensaje {message.id} en Redis")
             self.publisher.publish(msg)
+            logger.info(f"Publicado OK {message.id}")
 
             # [V4#13] Añadir este mensaje al final de la caché del canal.
             # IMPORTANTE: lo hacemos DESPUÉS de construir el contexto,
