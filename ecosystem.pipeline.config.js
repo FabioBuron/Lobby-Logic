@@ -17,6 +17,7 @@ module.exports = {
         CORS_ORIGINS: "https://www.lobbylogic.qzz.io",
         ENV: "production",
         LD_PRELOAD: "/home/ubuntu/lobby-logic/venv-pipeline/lib/python3.10/site-packages/scikit_learn.libs/libgomp-947d5fa1.so.1.0.0",
+        PYTHONUNBUFFERED: "1",
       }
     },
   ],
