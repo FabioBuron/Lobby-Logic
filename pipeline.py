@@ -686,7 +686,12 @@ class Pipeline:
             c = chunks[i]
             if full_text and real_offset > 0:
                 context_prefix = full_text[:real_offset].strip()
-                miss_texts.append(f"{context_prefix} {c.chunk_text}")
+                # Limpiar los delimitadores de mensajes para mmBERT
+                context_clean = " ".join([
+                    p.strip() for p in context_prefix.split("---MSG_SEP---")
+                    if p.strip()
+                ])
+                miss_texts.append(f"{context_clean} {c.chunk_text}")
             else:
                 miss_texts.append(c.chunk_text)
 
