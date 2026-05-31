@@ -1,5 +1,5 @@
 """
-discord_monitor.py — v3
+discord_monitor.py — v4
 ========================
 Fixes aplicados v2 (audit anterior):
   - [BUG#1]  Database._write_lock
@@ -22,6 +22,14 @@ Fixes aplicados v3 (audit profunda):
              llamar a channel.history() en cada mensaje. Reduce drásticamente
              las requests a la API de Discord.
   - [V4#14]  PRAGMA wal_checkpoint(TRUNCATE) periódico (cada 30 min).
+
+Fixes aplicados v4 (burst coalescing):
+  - [V5#1]   Burst debounce: same-user messages within BURST_TIMEOUT (8s)
+             are coalesced into a single message before pipeline processing.
+             Different-user interruption flushes immediately.
+  - [V5#2]   Context age limit: context from other users is only inherited
+             if within CONTEXT_MAX_AGE (300s = 5 min), aligning with the
+             DBSCAN dedup window in /api/insights.
 
 Contexto de mensajes:
   Opción C — hilo de reply si existe, ventana de 3 mensajes si no.
@@ -75,6 +83,12 @@ BOT_PERMISSIONS    = int(os.getenv("BOT_PERMISSIONS", "66560"))
 # 3 es el balance óptimo para BERT (512 tokens) con mensajes de Discord.
 CONTEXT_WINDOW     = int(os.getenv("CONTEXT_WINDOW", "3"))
 MSG_SEP            = os.getenv("MSG_SEP", "---MSG_SEP---")
+# Burst debounce: seconds to wait for more messages from the same user
+# before processing. Captures 95% of Discord "split message" bursts.
+BURST_TIMEOUT = int(os.getenv("BURST_TIMEOUT", "8"))
+# Context age limit: max seconds between messages for context inheritance.
+# Aligns with DBSCAN dedup window in /api/insights (300s = 5 min).
+CONTEXT_MAX_AGE = int(os.getenv("CONTEXT_MAX_AGE", "300"))
 # Clave secreta compartida con Next.js. Vacío = sin auth (solo desarrollo).
 API_SECRET         = os.getenv("API_SECRET", "")
 
@@ -143,6 +157,23 @@ class DiscordMessage:
     reply_to_id: Optional[str]
     context: list            # [{id: str, text: str}, ...]
     channel_name: Optional[str] = None  # solo si use_name_as_context=True
+
+
+@dataclass
+class PendingBurst:
+    """Buffer for coalescing rapid-fire messages from the same user."""
+    user_id: str
+    channel_id: str
+    game_id: int
+    guild_id: str
+    texts: list                    # text fragments in order
+    message_ids: list              # Discord message IDs in order
+    first_timestamp: int           # unix timestamp of first message
+    is_reply: bool                 # from first message only
+    reply_to_id: Optional[str]     # from first message only
+    has_attachments: bool          # True if ANY fragment has attachments
+    channel: object                # discord.TextChannel for reply chain
+    timer_handle: Optional[object] = None  # asyncio.TimerHandle
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -373,6 +404,12 @@ class DiscordMonitorBot(discord.Client):
         self._recent_messages: dict[str, deque] = {}
         self._recent_lock = threading.Lock()
 
+        # [V5#1] Burst buffer: pending messages per channel being coalesced.
+        # Key = channel_id, Value = PendingBurst.
+        # When the same user sends multiple messages in rapid succession,
+        # they are accumulated here and flushed as a single coalesced message.
+        self._pending_bursts: dict[str, PendingBurst] = {}
+
         # [V4#1] Loop del bot, asignado explícitamente en run_bot.
         # bot.loop en discord.py 2.x puede ser None o lanzar error si
         # se accede antes del start. Asignamos el nuestro propio.
@@ -400,16 +437,15 @@ class DiscordMonitorBot(discord.Client):
         with self._cache_lock:
             return len(self._channel_map)
 
-    def _push_recent(self, channel_id: str, message_id: str, text: str):
-        """[V4#13] Añade un mensaje a la caché del canal."""
+    def _push_recent(self, channel_id: str, message_id: str, text: str,
+                     user_id: str = "", timestamp: int = 0):
+        """[V4#13] Adds a message to the channel's recent cache."""
         with self._recent_lock:
             if channel_id not in self._recent_messages:
-                # maxlen = CONTEXT_WINDOW garantiza que solo guardamos
-                # los últimos N mensajes. Cuando se llena, los antiguos
-                # se descartan automáticamente al añadir nuevos.
                 self._recent_messages[channel_id] = deque(maxlen=CONTEXT_WINDOW)
             self._recent_messages[channel_id].append({
                 "id": message_id, "text": text,
+                "user_id": user_id, "timestamp": timestamp,
             })
 
     def _get_recent_context(self, channel_id: str) -> list[dict]:
@@ -438,8 +474,12 @@ class DiscordMonitorBot(discord.Client):
                 async for msg in channel.history(limit=CONTEXT_WINDOW):
                     if self._is_valid_context_message(msg):
                         msgs.append(msg)
-                for msg in reversed(msgs):  # más antiguo primero
-                    self._push_recent(cid, str(msg.id), msg.content)
+                for msg in reversed(msgs):  # oldest first
+                    self._push_recent(
+                        cid, str(msg.id), msg.content,
+                        user_id=str(msg.author.id),
+                        timestamp=int(msg.created_at.timestamp()),
+                    )
                 loaded += 1
             except Exception:
                 logger.warning(f"No se pudo pre-cargar historial del canal {cid}")
@@ -447,13 +487,7 @@ class DiscordMonitorBot(discord.Client):
 
 
     async def on_message(self, message: discord.Message):
-        # [V4#2] on_message NO debe hacer trabajo bloqueante.
-        # Si llegan muchos mensajes a la vez y construir el contexto
-        # tarda (fetch_message para replies puede esperar segundos),
-        # bloqueamos el event loop y Discord no entrega los siguientes.
-        # Solución: validamos rápido y delegamos en una tarea aparte.
-
-        # Validaciones rápidas (sin I/O)
+        # [V4#2] Quick validations (no I/O)
         if message.author == self.user:
             return
         if message.author.bot:
@@ -468,38 +502,104 @@ class DiscordMonitorBot(discord.Client):
         if game_id is None:
             return
 
-        # [V4#2] Lanzar el procesamiento como task independiente.
-        # Discord puede seguir entregando mensajes mientras este task
-        # construye contexto y publica en Redis.
-        self._push_recent(channel_id, str(message.id), message.content)
-        asyncio.create_task(self._process_message(message, channel_id, game_id))
+        user_id = str(message.author.id)
+        msg_timestamp = int(message.created_at.timestamp())
 
-    async def _process_message(
-        self,
-        message: discord.Message,
-        channel_id: str,
-        game_id: int,
-    ):
+        # [V5#1] Burst coalescing logic
+        pending = self._pending_bursts.get(channel_id)
+
+        if pending:
+            if pending.user_id == user_id:
+                # Same user continues typing → append to burst, reset timer
+                pending.texts.append(message.content)
+                pending.message_ids.append(str(message.id))
+                if len(message.attachments) > 0:
+                    pending.has_attachments = True
+                self._reset_burst_timer(channel_id)
+                return
+            else:
+                # Different user interrupted → flush previous burst NOW
+                await self._flush_burst(channel_id)
+
+        # Start a new burst for this user
+        is_reply = (
+            message.reference is not None
+            and message.reference.message_id is not None
+        )
+        reply_to_id = str(message.reference.message_id) if is_reply else None
+
+        self._pending_bursts[channel_id] = PendingBurst(
+            user_id=user_id,
+            channel_id=channel_id,
+            game_id=game_id,
+            guild_id=str(message.guild.id) if message.guild else "",
+            texts=[message.content],
+            message_ids=[str(message.id)],
+            first_timestamp=msg_timestamp,
+            is_reply=is_reply,
+            reply_to_id=reply_to_id,
+            has_attachments=len(message.attachments) > 0,
+            channel=message.channel,
+        )
+        self._reset_burst_timer(channel_id)
+
+    def _reset_burst_timer(self, channel_id: str):
+        """[V5#1] Cancel existing timer and schedule a new flush."""
+        pending = self._pending_bursts.get(channel_id)
+        if not pending:
+            return
+        if pending.timer_handle:
+            pending.timer_handle.cancel()
+        loop = self._monitor_loop
+        if loop:
+            def _on_timeout():
+                loop.create_task(self._flush_burst(channel_id))
+            pending.timer_handle = loop.call_later(BURST_TIMEOUT, _on_timeout)
+
+    async def _flush_burst(self, channel_id: str):
         """
-        [V4#2] Procesamiento del mensaje en task aparte.
-        Construye contexto, publica en Redis, y actualiza la caché.
-        Cualquier excepción se loguea sin afectar al event loop principal.
+        [V5#1] Flush a pending burst: coalesce all fragments into one message,
+        build context, and publish to Redis.
         """
+        pending = self._pending_bursts.pop(channel_id, None)
+        if not pending:
+            return
+
+        if pending.timer_handle:
+            pending.timer_handle.cancel()
+
         try:
-            logger.info(f"Procesando mensaje {message.id} canal {channel_id}")
-            now = int(time.time())
+            # Coalesce all text fragments into a single message
+            coalesced_text = "\n".join(pending.texts)
+            canonical_id = pending.message_ids[0]  # first msg ID = canonical
 
-            # Detectar si es reply
-            is_reply = message.reference is not None
-            reply_to_id = None
-            if is_reply and message.reference.message_id:
-                reply_to_id = str(message.reference.message_id)
-
-            # [V4#13] Construir contexto. Si es reply, sube cadena vía API.
-            # Si no es reply, construye desde la caché en memoria (sin I/O).
-            context = await self._build_context(
-                message, channel_id, is_reply, reply_to_id
+            # Push coalesced message to recent cache (for future context)
+            self._push_recent(
+                channel_id, canonical_id, coalesced_text,
+                user_id=pending.user_id,
+                timestamp=pending.first_timestamp,
             )
+
+            # Build context
+            if pending.is_reply and pending.reply_to_id:
+                context = await self._build_reply_chain(
+                    pending.channel, pending.reply_to_id
+                )
+            else:
+                # Window mode with 5-minute age limit
+                ctx = self._get_recent_context(channel_id)
+                context = []
+                for c in ctx:
+                    # Skip own messages (the coalesced one was just pushed)
+                    if c.get("user_id") == pending.user_id:
+                        continue
+                    # Enforce CONTEXT_MAX_AGE (5 min)
+                    msg_ts = c.get("timestamp", 0)
+                    if msg_ts and abs(pending.first_timestamp - msg_ts) >= CONTEXT_MAX_AGE:
+                        continue
+                    context.append({"id": c["id"], "text": c["text"]})
+
+            # Resolve channel_name for pipeline context prefix
             channel_info = self.get_channel_info(channel_id)
             channel_name_ctx = None
             if channel_info and channel_info.get("use_name_as_context"):
@@ -507,46 +607,31 @@ class DiscordMonitorBot(discord.Client):
 
             msg = DiscordMessage(
                 type="message",
-                game_id=game_id,
+                game_id=pending.game_id,
                 channel_id=channel_id,
-                guild_id=str(message.guild.id) if message.guild else "",
-                message_id=str(message.id),
-                text=message.content,
-                timestamp=int(message.created_at.timestamp()),
-                fetched_at=now,
-                has_attachments=len(message.attachments) > 0,
-                is_reply=is_reply,
-                reply_to_id=reply_to_id,
+                guild_id=pending.guild_id,
+                message_id=canonical_id,
+                text=coalesced_text,
+                timestamp=pending.first_timestamp,
+                fetched_at=int(time.time()),
+                has_attachments=pending.has_attachments,
+                is_reply=pending.is_reply,
+                reply_to_id=pending.reply_to_id,
                 context=context,
-                channel_name=channel_name_ctx,   # None si use_name_as_context=False
+                channel_name=channel_name_ctx,
             )
-            logger.info(f"Publicando mensaje {message.id} en Redis")
+
+            n = len(pending.texts)
+            label = f"({n} fragments)" if n > 1 else ""
+            logger.info(f"Publishing coalesced message {canonical_id} {label} to Redis")
             self.publisher.publish(msg)
-            logger.info(f"Publicado OK {message.id}")
+            logger.info(f"Published OK {canonical_id}")
 
         except Exception:
-            # [V4#2] Capturar todo: este task corre fuera de on_message
-            # y una excepción no manejada aquí no se reportaría.
-            logger.exception(f"Error procesando mensaje {message.id}")
-
-    async def _build_context(
-        self,
-        message: discord.Message,
-        channel_id: str,
-        is_reply: bool,
-        reply_to_id: Optional[str],
-    ) -> list[dict]:
-        """
-        Opción C: hilo de reply si es reply, ventana si no lo es.
-        Devuelve [{id, text}, ...] del más antiguo al más reciente.
-        """
-        if is_reply and reply_to_id:
-            # Reply → sube cadena (sigue requiriendo fetch_message).
-            return await self._build_reply_chain(message.channel, reply_to_id)
-        else:
-            ctx = self._get_recent_context(channel_id)
-            # Excluir el mensaje actual (ya fue añadido en on_message)
-            return [c for c in ctx if c["id"] != str(message.id)]
+            logger.exception(
+                f"Error flushing burst for channel {channel_id} "
+                f"(messages: {pending.message_ids})"
+            )
     
     async def _build_reply_chain(
         self,
@@ -850,7 +935,7 @@ def main():
     logger.info("Discord Monitor v2 — arrancando")
     logger.info(f"DB: {DB_PATH} | Redis: {REDIS_URL} | API: {API_HOST}:{API_PORT}")
     logger.info(f"Auth: {'ACTIVA (X-API-Key)' if API_SECRET else 'DESACTIVADA — configura API_SECRET en producción'}")
-    logger.info(f"Contexto: ventana={CONTEXT_WINDOW} msgs | hilo si es reply")
+    logger.info(f"Contexto: ventana={CONTEXT_WINDOW} msgs | burst={BURST_TIMEOUT}s | max_age={CONTEXT_MAX_AGE}s")
     logger.info("=" * 60)
 
     db = Database(DB_PATH)
