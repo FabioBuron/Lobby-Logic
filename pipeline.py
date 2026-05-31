@@ -55,6 +55,7 @@ from uuid import uuid4
 import httpx
 import redis
 import spacy
+from spacy.language import Language
 import torch
 from dotenv import load_dotenv
 from optimum.onnxruntime import ORTModelForFeatureExtraction
@@ -200,8 +201,31 @@ def _drop_none(d: dict) -> dict:
     """Elimina claves con valor None para que Convex no reciba null en campos opcionales."""
     return {k: v for k, v in d.items() if v is not None}
 # ─────────────────────────────────────────────────────────────────────────────
+# Componente spaCy para segmentación de oraciones robusta y determinista
+# ─────────────────────────────────────────────────────────────────────────────
+@Language.component("custom_sentencizer")
+def custom_sentencizer(doc):
+    """
+    Segmentador de oraciones rule-based altamente robusto para chat informal.
+    Establece límites de oración en el token inmediatamente posterior a cualquier token
+    que termine con '.', '!' o '?'. Esto maneja casos como 'run..' o 'ryze. con'
+    sin importar la capitalización de la siguiente palabra.
+    """
+    if len(doc) > 0:
+        doc[0].is_sent_start = True
+    for i, token in enumerate(doc[:-1]):
+        text = token.text.strip()
+        if any(text.endswith(c) for c in (".", "!", "?")):
+            doc[i+1].is_sent_start = True
+        else:
+            if doc[i+1].is_sent_start is None:
+                doc[i+1].is_sent_start = False
+    return doc
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Clase principal del pipeline
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 class Pipeline:
     def __init__(self) -> None:
@@ -259,10 +283,11 @@ class Pipeline:
             },
         )
 
-        # spaCy
-        logger.info("Cargando spaCy (%s)...", SPACY_MODEL)
-        self.nlp = spacy.load(SPACY_MODEL)
-        logger.info("spaCy: OK")
+        # spaCy: usar modelo en blanco con sentencizer personalizado para máxima rapidez y robustez
+        logger.info("Cargando spaCy sentencizer (blank)...")
+        self.nlp = spacy.blank("xx")
+        self.nlp.add_pipe("custom_sentencizer")
+        logger.info("spaCy sentencizer: OK")
 
         # Gemma ONNX
         logger.info("Cargando Gemma ONNX desde '%s'...", GEMMA_ONNX_PATH)
@@ -510,14 +535,29 @@ class Pipeline:
         output = self.gemma_model(**inputs)
         token_embeddings = output.last_hidden_state[0]       # numpy (seq_len, 768)
 
-        # Segmentación con spaCy
-        doc = self.nlp(text)
-        sentences = [
-            (s.start_char, s.end_char, s.text.strip())
-            for s in doc.sents
-            if len(s.text.strip()) > 5
-        ]
-        # Fallback: si spaCy descarta todo, usar el texto completo como chunk único
+        # Segmentación híbrida: por líneas (\n) y luego spaCy dentro de cada línea
+        sentences = []
+        lines = text.split("\n")
+        current_offset = 0
+        for line in lines:
+            line_len = len(line)
+            if line.strip():
+                # Segmentar con spaCy dentro de la línea
+                doc = self.nlp(line)
+                line_sents = [
+                    (s.start_char + current_offset, s.end_char + current_offset, s.text.strip())
+                    for s in doc.sents
+                    if len(s.text.strip()) > 0
+                ]
+                # Fallback por línea: si spaCy descarta la línea pero no está vacía,
+                # generamos un chunk de fallback con la línea completa.
+                # Establecer el límite a 0 caracteres para que NUNCA se descarte.
+                if not line_sents and len(line.strip()) > 0:
+                    line_sents = [(current_offset, current_offset + line_len, line.strip())]
+                sentences.extend(line_sents)
+            current_offset += line_len + 1 # +1 por el \n
+
+        # Fallback global: si no queda absolutamente nada, usar el texto completo
         if not sentences and text.strip():
             sentences = [(0, len(text), text.strip())]
 
@@ -762,7 +802,7 @@ class Pipeline:
                 if c.get("text", "").strip()
             ]
             if context_strings:
-                base["context"] = json.dumps(context_strings)
+                base["context_json"] = json.dumps(context_strings)
 
 
           
