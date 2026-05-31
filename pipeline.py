@@ -379,7 +379,12 @@ class Pipeline:
             return
 
         # FASES 4 + 5 — Caché Qdrant + mmBERT
-        chunks = self._classify_chunks(chunks, game_id=int(msg.get("game_id", 0)), message_id=message_id)
+        chunks = self._classify_chunks(
+            chunks,
+            game_id=int(msg.get("game_id", 0)),
+            message_id=message_id,
+            full_text=full_text,
+        )
 
         # Calcular low_confidence: ningún chunk supera el umbral de confianza máximo
         max_conf = max(
@@ -636,6 +641,7 @@ class Pipeline:
         chunks: list[Chunk],
         game_id: int,
         message_id: str,
+        full_text: str = "",
     ) -> list[Chunk]:
         """
         Para cada chunk:
@@ -668,7 +674,21 @@ class Pipeline:
             return chunks
 
         # Fase 5 — mmBERT en batch para todos los MISS
-        miss_texts = [chunks[i].chunk_text for i in miss_indices]
+        miss_texts = []
+        real_offset = 0
+        if full_text:
+            sep = "\n---MSG_SEP---\n"
+            real_text_start = full_text.rfind(sep)
+            if real_text_start != -1:
+                real_offset = real_text_start + len(sep)
+
+        for i in miss_indices:
+            c = chunks[i]
+            if full_text and real_offset > 0:
+                context_prefix = full_text[:real_offset].strip()
+                miss_texts.append(f"{context_prefix} {c.chunk_text}")
+            else:
+                miss_texts.append(c.chunk_text)
 
         # Tokenizar en batch (padding + truncation)
         encoded = self.mmbert_tokenizer(
