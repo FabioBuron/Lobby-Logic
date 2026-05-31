@@ -573,13 +573,6 @@ class DiscordMonitorBot(discord.Client):
             coalesced_text = "\n".join(pending.texts)
             canonical_id = pending.message_ids[0]  # first msg ID = canonical
 
-            # Push coalesced message to recent cache (for future context)
-            self._push_recent(
-                channel_id, canonical_id, coalesced_text,
-                user_id=pending.user_id,
-                timestamp=pending.first_timestamp,
-            )
-
             # Build context
             if pending.is_reply and pending.reply_to_id:
                 context = await self._build_reply_chain(
@@ -590,14 +583,20 @@ class DiscordMonitorBot(discord.Client):
                 ctx = self._get_recent_context(channel_id)
                 context = []
                 for c in ctx:
-                    # Skip own messages (the coalesced one was just pushed)
-                    if c.get("user_id") == pending.user_id:
-                        continue
                     # Enforce CONTEXT_MAX_AGE (5 min)
                     msg_ts = c.get("timestamp", 0)
                     if msg_ts and abs(pending.first_timestamp - msg_ts) >= CONTEXT_MAX_AGE:
                         continue
                     context.append({"id": c["id"], "text": c["text"]})
+
+            # Push coalesced message to recent cache (for future context)
+            # Pushed AFTER building context so we don't accidentally include ourselves
+            # but we DO inherit context from our own previous messages (same author within 5 mins).
+            self._push_recent(
+                channel_id, canonical_id, coalesced_text,
+                user_id=pending.user_id,
+                timestamp=pending.first_timestamp,
+            )
 
             # Resolve channel_name for pipeline context prefix
             channel_info = self.get_channel_info(channel_id)
