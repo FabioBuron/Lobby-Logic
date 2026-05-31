@@ -194,13 +194,23 @@ def cluster(body: ClusterRequest):
     labels_l = [c["labels"] for c in body.chunks]
     X = np.array([c["embedding"] for c in body.chunks], dtype=np.float32)
 
-    # Normalizar a norma 1 — distancia euclidiana = distancia coseno
-    X = sk_normalize(X, norm="l2")
+    # Mitigar anisotropía (Representation Degeneration) mediante Mean Centering.
+    # Los modelos compactos (Gemma, BERT) tienden a apiñar sus vectores de salida
+    # en un cono hiperdimensional estrecho. Al sustraer la media global,
+    # expandimos la nube de puntos y calibramos la similitud coseno.
+    X_mean = X.mean(axis=0)
+    X_centered = X - X_mean
 
-    # DBSCAN con métrica euclidiana sobre vectores normalizados
-    # eps=0.18 ≈ similitud coseno > 0.82 (1 - 0.18 = 0.82)
+    # Normalizar los vectores centrados a norma L2 de forma segura
+    # (previniendo divisiones por cero si los inputs son idénticos).
+    norms = np.linalg.norm(X_centered, axis=1, keepdims=True)
+    norms[norms < 1e-9] = 1.0
+    X_norm = X_centered / norms
+
+    # DBSCAN con métrica euclidiana sobre vectores centrados y normalizados.
+    # En el espacio calibrado, las distancias coinciden perfectamente con los cosenos centrados.
     db = DBSCAN(eps=body.eps, min_samples=body.min_samples, metric="euclidean", n_jobs=1)
-    db.fit(X)
+    db.fit(X_norm)
     cluster_labels = db.labels_  # -1 = ruido (no pertenece a ningún cluster)
 
     # Agrupar índices por cluster
@@ -216,10 +226,12 @@ def cluster(body: ClusterRequest):
 
     result = []
     for cluster_id, indices in sorted_clusters:
-        # Centroide — chunk más cercano al centro del cluster
-        vecs = X[indices]
+        # Centroide — chunk más cercano al centro del cluster en el espacio calibrado
+        vecs = X_norm[indices]
         centroid = vecs.mean(axis=0)
-        centroid /= np.linalg.norm(centroid)
+        centroid_norm = np.linalg.norm(centroid)
+        if centroid_norm > 1e-9:
+            centroid /= centroid_norm
         similarities = vecs @ centroid
         center_idx = indices[int(similarities.argmax())]
 
