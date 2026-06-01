@@ -652,6 +652,34 @@ class Pipeline:
 
         # Fase 4 — Búsqueda en caché Qdrant
         for i, chunk in enumerate(chunks):
+            # Bypass para arte ASCII, Braille y chunks sin caracteres alfanuméricos (puros símbolos)
+            text_clean = chunk.chunk_text.strip()
+            is_junk = False
+            if not text_clean:
+                is_junk = True
+            elif not any(char.isalnum() for char in text_clean):
+                is_junk = True
+            else:
+                braille_or_block_count = sum(
+                    1 for char in text_clean 
+                    if ('\u2800' <= char <= '\u28FF') or ('\u2500' <= char <= '\u259F')
+                )
+                if braille_or_block_count > 0:
+                    alnum_count = sum(1 for char in text_clean if char.isalnum())
+                    total_non_space = sum(1 for char in text_clean if not char.isspace())
+                    if total_non_space > 0 and (alnum_count / total_non_space) < 0.20:
+                        is_junk = True
+            
+            if is_junk:
+                chunk.labels = ["Junk"]
+                chunk.confidence_scores = {
+                    "Bug": 0.0, "Balance": 0.0, "Criticism": 0.0, "Suggestion": 0.0,
+                    "Appreciation": 0.0, "Performance": 0.0, "Junk": 1.0, "Generic": 0.0
+                }
+                chunk.cache_hit = True
+                logger.info("Bypass de Junk para arte ASCII/Braille en chunk: '%s...'", chunk.chunk_text[:40])
+                continue
+
             results = self.qdrant_client.query_points(
                 collection_name=QDRANT_COLLECTION,
                 query=chunk.vector,
