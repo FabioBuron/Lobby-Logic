@@ -323,6 +323,14 @@ class Database:
             )
         return cur.rowcount > 0
 
+    def remove_server_channels(self, guild_id, game_id):
+        with self.transaction() as c:
+            cur = c.execute(
+                "DELETE FROM monitored_channels WHERE guild_id=? AND game_id=?",
+                (guild_id, game_id)
+            )
+        return cur.rowcount > 0
+
     def list_channels(self):
         with self.conn() as c:
             rows = c.execute(
@@ -851,6 +859,13 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
             raise HTTPException(404, f"Canal {channel_id} no encontrado o ya inactivo")
         bot.refresh_channel_cache()
         logger.info(f"Canal desactivado: {channel_id}")
+
+    @app.delete("/servers/{guild_id}", status_code=204)
+    def remove_server(guild_id: str, game_id: int):
+        if not db.remove_server_channels(guild_id, game_id):
+            raise HTTPException(404, f"No se encontraron canales para el servidor {guild_id} y juego {game_id}")
+        bot.refresh_channel_cache()
+        logger.info(f"Servidor desvinculado del juego {game_id}: {guild_id}")
 
     class UpdateChannelRequest(BaseModel):
         use_name_as_context: bool
