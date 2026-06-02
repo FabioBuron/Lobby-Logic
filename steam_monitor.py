@@ -400,10 +400,12 @@ class SteamMonitor:
     @property
     def should_stop(self): return self._stop_requested.is_set()
 
-    def run_cycle(self):
+    def run_cycle(self, start_hour: Optional[int] = None):
         if self.should_stop: return
-        games = self._get_active_games()
-        logger.info(f"Iniciando ciclo para {len(games)} pares game/app_id")
+        games = self._get_active_games(start_hour)
+        if not games:
+            return
+        logger.info(f"Iniciando ciclo para {len(games)} pares game/app_id (start_hour={start_hour})")
         for game_id, app_id in games:
             if self.should_stop: break
             try: self._process_app(game_id, app_id)
@@ -466,9 +468,12 @@ class SteamMonitor:
 
     # ── SQLite ───────────────────────────────────────────────────
 
-    def _get_active_games(self):
+    def _get_active_games(self, start_hour: Optional[int] = None):
         with self.db.conn() as c:
-            rows = c.execute("SELECT game_id, app_id FROM games WHERE active=1").fetchall()
+            if start_hour is not None:
+                rows = c.execute("SELECT game_id, app_id FROM games WHERE active=1 AND start_hour=?", (start_hour,)).fetchall()
+            else:
+                rows = c.execute("SELECT game_id, app_id FROM games WHERE active=1").fetchall()
         return [(int(r["game_id"]), int(r["app_id"])) for r in rows]
 
     def _get_state(self, app_id):
@@ -695,21 +700,19 @@ def run_scheduler(monitor: SteamMonitor):
         """Programa run_cycle a las h:00, h+8:00 y h+16:00 UTC."""
         for offset in (0, 8, 16):
             run_at = f"{(h + offset) % 24:02d}:00"
-            schedule.every().day.at(run_at, "UTC").do(monitor.run_cycle)
-            logger.info(f"  Programado ciclo a las {run_at} UTC")
+            schedule.every().day.at(run_at, "UTC").do(monitor.run_cycle, start_hour=h)
+            logger.info(f"  Programado ciclo a las {run_at} UTC para start_hour={h}")
 
     def _refresh_schedule():
         """Recalcula las tareas según los start_hour actuales en la BD."""
         schedule.clear()
+        schedule.every().hour.do(_refresh_schedule)
         games = monitor.list_games_with_start_hour()
         hours = {g["start_hour"] for g in games if g["active"]} or {9}
         for h in sorted(hours):
             _schedule_for_hour(h)
 
     _refresh_schedule()
-
-    # Refrescar cada hora por si se añadió un juego con nuevo start_hour
-    schedule.every().hour.do(_refresh_schedule)
 
     while not monitor.should_stop:
         schedule.run_pending()

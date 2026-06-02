@@ -456,11 +456,13 @@ class SubredditMonitor:
     def should_stop(self) -> bool:
         return self._stop_requested.is_set()
 
-    def run_cycle(self):
+    def run_cycle(self, start_hour: Optional[int] = None):
         if self.should_stop:
             return
-        games = self._get_active_games()
-        logger.info(f"Iniciando ciclo para {len(games)} pares game/subreddit")
+        games = self._get_active_games(start_hour)
+        if not games:
+            return
+        logger.info(f"Iniciando ciclo para {len(games)} pares game/subreddit (start_hour={start_hour})")
         for game_id, subreddit in games:
             if self.should_stop:
                 break
@@ -583,11 +585,17 @@ class SubredditMonitor:
 
     # ── SQLite ───────────────────────────────────────────────────
 
-    def _get_active_games(self):
+    def _get_active_games(self, start_hour: Optional[int] = None):
         with self.db.conn() as c:
-            rows = c.execute(
-                "SELECT game_id, subreddit FROM games WHERE active = 1"
-            ).fetchall()
+            if start_hour is not None:
+                rows = c.execute(
+                    "SELECT game_id, subreddit FROM games WHERE active = 1 AND start_hour=?",
+                    (start_hour,)
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT game_id, subreddit FROM games WHERE active = 1"
+                ).fetchall()
         return [(int(r["game_id"]), r["subreddit"]) for r in rows]
 
     def _get_state(self, game_id, subreddit):
@@ -862,18 +870,18 @@ def run_scheduler(monitor: SubredditMonitor):
     def _schedule_for_hour(h: int):
         for offset in (0, 8, 16):
             run_at = f"{(h + offset) % 24:02d}:00"
-            schedule.every().day.at(run_at, "UTC").do(monitor.run_cycle)
-            logger.info(f"  Programado ciclo a las {run_at} UTC")
+            schedule.every().day.at(run_at, "UTC").do(monitor.run_cycle, start_hour=h)
+            logger.info(f"  Programado ciclo a las {run_at} UTC para start_hour={h}")
 
     def _refresh_schedule():
         schedule.clear()
+        schedule.every().hour.do(_refresh_schedule)
         games = monitor.list_games_with_start_hour()
         hours = {g["start_hour"] for g in games if g["active"]} or {9}
         for h in sorted(hours):
             _schedule_for_hour(h)
 
     _refresh_schedule()
-    schedule.every().hour.do(_refresh_schedule)
 
     while not monitor.should_stop:
         schedule.run_pending()
