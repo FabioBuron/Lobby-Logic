@@ -339,6 +339,14 @@ class Database:
                 )
         return cur.rowcount > 0
 
+    def remove_user_channels(self, user_id: str):
+        with self.transaction() as c:
+            cur = c.execute(
+                "DELETE FROM monitored_channels WHERE user_id=?",
+                (user_id,)
+            )
+        return cur.rowcount > 0
+
     def list_channels(self, game_id: "int | None" = None, user_id: str = ""):
         with self.conn() as c:
             if game_id is not None and user_id:
@@ -798,7 +806,7 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
                 other_users_guilds = {
                     ch["guild_id"]
                     for ch in db.list_channels()
-                    if ch["active"] and ch["user_id"] != user_id
+                    if ch["user_id"] and ch["user_id"] != user_id
                 }
                 guilds = [g for g in bot.guilds if str(g.id) not in other_users_guilds]                                                                           
             else:                                                                                                                              
@@ -895,6 +903,34 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
             raise HTTPException(404, f"No se encontraron canales para el servidor {guild_id} y juego {game_id}")
         bot.refresh_channel_cache()
         logger.info(f"Servidor desvinculado del juego {game_id}: {guild_id}")
+
+    @app.delete("/users/{user_id}", status_code=204)
+    def remove_user(user_id: str):
+        # 1. Obtener todos los guild_ids que el usuario tiene registrados
+        channels = db.list_channels(user_id=user_id)
+        guild_ids = {ch["guild_id"] for ch in channels}
+
+        # 2. Eliminar todos los canales de este usuario de la base de datos
+        db.remove_user_channels(user_id)
+        
+        # 3. Para cada servidor, si ya no tiene ningún canal monitorizado activo en la BD
+        # (por parte de ningún usuario), y el bot está en el servidor, hacer que el bot se salga.
+        for guild_id in guild_ids:
+            active_channels_in_guild = [
+                ch for ch in db.list_channels()
+                if ch["guild_id"] == guild_id and ch["active"]
+            ]
+            if not active_channels_in_guild:
+                try:
+                    guild = bot.get_guild(int(guild_id))
+                    if guild is not None:
+                        logger.info(f"Saliendo del servidor {guild.name} ({guild_id}) porque no quedan canales monitorizados.")
+                        asyncio.run_coroutine_threadsafe(guild.leave(), bot._monitor_loop)
+                except Exception as e:
+                    logger.error(f"Error al intentar que el bot salga del servidor {guild_id}: {e}")
+
+        bot.refresh_channel_cache()
+        logger.info(f"Datos del usuario eliminados en Discord monitor: {user_id}")
 
     class UpdateChannelRequest(BaseModel):
         use_name_as_context: bool
