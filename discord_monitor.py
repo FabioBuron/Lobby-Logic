@@ -258,6 +258,7 @@ class Database:
             for stmt in [
                 "ALTER TABLE monitored_channels ADD COLUMN channel_name TEXT",
                 "ALTER TABLE monitored_channels ADD COLUMN use_name_as_context BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE monitored_channels ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",
             ]:
                 try:
                     c.execute(stmt)
@@ -302,16 +303,16 @@ class Database:
                 if existing["active"]: return False
                 c.execute(
                     "UPDATE monitored_channels "
-                    "SET active=1, game_id=?, channel_name=?, use_name_as_context=? "
+                    "SET active=1, game_id=?, channel_name=?, use_name_as_context=?, user_id=? "
                     "WHERE channel_id=?",
-                    (game_id, channel_name, use_name_as_context, channel_id)
+                    (game_id, channel_name, use_name_as_context, user_id, channel_id)
                 )
                 return True
             c.execute(
                 "INSERT INTO monitored_channels "
-                "(channel_id, guild_id, game_id, channel_name, use_name_as_context) "
-                "VALUES (?,?,?,?,?)",
-                (channel_id, guild_id, game_id, channel_name, use_name_as_context)
+                "(channel_id, guild_id, game_id, channel_name, use_name_as_context, user_id) "
+                "VALUES (?,?,?,?,?,?)",
+                (channel_id, guild_id, game_id, channel_name, use_name_as_context, user_id)
             )
         return True
 
@@ -323,23 +324,46 @@ class Database:
             )
         return cur.rowcount > 0
 
-    def remove_server_channels(self, guild_id, game_id):
+    def remove_server_channels(self, guild_id, game_id, user_id: str = ""):
         with self.transaction() as c:
-            cur = c.execute(
-                "DELETE FROM monitored_channels WHERE guild_id=? AND game_id=?",
-                (guild_id, game_id)
-            )
+            if user_id:
+                cur = c.execute(
+                    "DELETE FROM monitored_channels WHERE guild_id=? AND game_id=? AND user_id=?",
+                    (guild_id, game_id, user_id)
+                )
+            else:
+                cur = c.execute(
+                    "DELETE FROM monitored_channels WHERE guild_id=? AND game_id=?",
+                    (guild_id, game_id)
+                )
         return cur.rowcount > 0
 
-    def list_channels(self):
+    def list_channels(self, game_id: "int | None" = None, user_id: str = ""):
         with self.conn() as c:
-            rows = c.execute(
-                "SELECT channel_id, guild_id, game_id, active, channel_name, use_name_as_context FROM monitored_channels ORDER BY guild_id"
-            ).fetchall()
+            if game_id is not None and user_id:
+                rows = c.execute(
+                    "SELECT channel_id, guild_id, game_id, active, channel_name, use_name_as_context, user_id FROM monitored_channels WHERE game_id=? AND user_id=? ORDER BY guild_id",
+                    (game_id, user_id)
+                ).fetchall()
+            elif game_id is not None:
+                rows = c.execute(
+                    "SELECT channel_id, guild_id, game_id, active, channel_name, use_name_as_context, user_id FROM monitored_channels WHERE game_id=? ORDER BY guild_id",
+                    (game_id,)
+                ).fetchall()
+            elif user_id:
+                rows = c.execute(
+                    "SELECT channel_id, guild_id, game_id, active, channel_name, use_name_as_context, user_id FROM monitored_channels WHERE user_id=? ORDER BY guild_id",
+                    (user_id,)
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT channel_id, guild_id, game_id, active, channel_name, use_name_as_context, user_id FROM monitored_channels ORDER BY guild_id"
+                ).fetchall()
         return [{"channel_id": r["channel_id"], "guild_id": r["guild_id"],
-                 "game_id": int(r["game_id"]), "active": bool(r["active"]), "channel_name": r["channel_name"], "use_name_as_context": bool(r["use_name_as_context"])} for r in rows]
+                 "game_id": int(r["game_id"]), "active": bool(r["active"]), "channel_name": r["channel_name"],
+                 "use_name_as_context": bool(r["use_name_as_context"]), "user_id": r["user_id"]} for r in rows]
 
-    def list_channels_for_guild(self, guild_id):
+    def list_channels_for_guild(self, guild_id, user_id: str = ""):
         with self.conn() as c:
             rows = c.execute(
                 "SELECT channel_id, game_id, active, channel_name, use_name_as_context FROM monitored_channels WHERE guild_id=?",
@@ -726,6 +750,7 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         channel_id:          str
         game_id:             int
         use_name_as_context: bool = False
+        user_id:             str = ""
 
     class ChannelResponse(BaseModel):
         channel_id: str; guild_id: str; game_id: int; active: bool; channel_name: str | None = None; use_name_as_context: bool = False
@@ -753,7 +778,7 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         return {"invite_url": url}
 
     @app.get("/servers")                                                                                                                       
-    def list_servers(game_id: int | None = None):                                                                                              
+    def list_servers(game_id: int | None = None, user_id: str = ""):                                                                                              
         """                                                                                                                                    
         Si se pasa game_id, devuelve solo los guilds que tienen canales                                                                        
         monitorizados activos para ese juego.                                                                                                  
@@ -761,11 +786,10 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         """                                                                                                                                    
         if game_id is not None:                                                                                                                
             # Obtener guild_ids con canales activos para este juego                                                                            
-            channels = db.list_channels()                                                                                                      
-            allowed_guilds = {                                                                                                                 
-                ch["guild_id"]                                                                                                                 
-                for ch in channels                                                                                                             
-                if ch["game_id"] == game_id and ch["active"]                                                                                   
+            allowed_guilds = {
+                ch["guild_id"]
+                for ch in db.list_channels(game_id=game_id, user_id=user_id)
+                if ch["active"]
             }                                                                                                                                  
             # SOLUCIÓN: Si no hay canales en la BD para este juego, permitimos seleccionar cualquiera                                          
             if not allowed_guilds:                                                                                                             
@@ -786,7 +810,7 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         ]                                            
 
     @app.get("/servers/{guild_id}/channels")                                                                                                   
-    def list_guild_channels(guild_id: str, game_id: int | None = None):                                                                                                    
+    def list_guild_channels(guild_id: str, game_id: int | None = None, user_id: str = ""):                                                                                                    
         # Intentar de la caché síncrona y, si no, buscar en la lista de guilds cargados                                                        
         guild = bot.get_guild(int(guild_id))                                                                                                   
         if not guild:                                                                                                                          
@@ -803,7 +827,7 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
 
         monitored = {
             ch["channel_id"]: ch
-            for ch in db.list_channels_for_guild(guild_id)
+            for ch in db.list_channels_for_guild(guild_id, user_id=user_id)
             if ch["active"] and (game_id is None or ch["game_id"] == game_id)
         }
         channels = []
@@ -823,11 +847,8 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         return channels
 
     @app.get("/channels", response_model=list[ChannelResponse])
-    def list_channels(game_id: int | None = None):
-        channels = db.list_channels()
-        if game_id is not None:
-            channels = [ch for ch in channels if int(ch["game_id"]) == game_id]
-        return channels
+    def list_channels(game_id: int | None = None, user_id: str = ""):
+        return db.list_channels(game_id=game_id, user_id=user_id)
 
     @app.post("/channels", status_code=201, response_model=ChannelResponse)
     def add_channel(body: AddChannelRequest):
@@ -841,7 +862,8 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         guild_id = str(channel.guild.id)
         if not db.add_channel(body.channel_id, guild_id, body.game_id,
                               channel_name=channel_name,
-                              use_name_as_context=body.use_name_as_context):
+                              use_name_as_context=body.use_name_as_context,
+                              user_id=body.user_id):
             raise HTTPException(409, f"Canal {body.channel_id} ya monitorizado")
         bot.refresh_channel_cache()
         logger.info(
@@ -861,8 +883,8 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         logger.info(f"Canal desactivado: {channel_id}")
 
     @app.delete("/servers/{guild_id}", status_code=204)
-    def remove_server(guild_id: str, game_id: int):
-        if not db.remove_server_channels(guild_id, game_id):
+    def remove_server(guild_id: str, game_id: int, user_id: str = ""):
+        if not db.remove_server_channels(guild_id, game_id, user_id=user_id):
             raise HTTPException(404, f"No se encontraron canales para el servidor {guild_id} y juego {game_id}")
         bot.refresh_channel_cache()
         logger.info(f"Servidor desvinculado del juego {game_id}: {guild_id}")
