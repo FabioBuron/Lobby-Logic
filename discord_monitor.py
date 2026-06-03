@@ -783,7 +783,7 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
         """                                                                                                                                    
         Si se pasa game_id, devuelve solo los guilds que tienen canales                                                                        
         monitorizados activos para ese juego.                                                                                                  
-        Si es la primera vinculación (no hay canales activos aún), devuelve todos.                                                             
+        Si es la primera vinculación (no hay canales activos aún), devuelve todos los disponibles.                                                             
         """                                                                                                                                    
         if game_id is not None:                                                                                                                
             # Obtener guild_ids con canales activos para este juego                                                                            
@@ -792,9 +792,15 @@ def create_api(bot: DiscordMonitorBot, db: Database) -> FastAPI:
                 for ch in db.list_channels(game_id=game_id, user_id=user_id)
                 if ch["active"]
             }                                                                                                                                  
-            # SOLUCIÓN: Si no hay canales en la BD para este juego, permitimos seleccionar cualquiera                                          
+            # SOLUCIÓN: Si no hay canales en la BD para este juego, permitimos seleccionar cualquiera
+            # pero EXCLUYENDO aquellos que ya tienen canales activos de otros usuarios para proteger la privacidad.
             if not allowed_guilds:                                                                                                             
-                guilds = bot.guilds                                                                                                            
+                other_users_guilds = {
+                    ch["guild_id"]
+                    for ch in db.list_channels()
+                    if ch["active"] and ch["user_id"] != user_id
+                }
+                guilds = [g for g in bot.guilds if str(g.id) not in other_users_guilds]                                                                           
             else:                                                                                                                              
                 guilds = [g for g in bot.guilds if str(g.id) in allowed_guilds]                                                                
         else:                                                                                                                                  
