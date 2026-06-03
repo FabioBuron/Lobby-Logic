@@ -99,7 +99,8 @@ def resolve_chunk_labels(prob_by_convex: dict[str, float],
         [(lbl, p) for lbl, p in prob_by_convex.items() if p >= thresholds.get(lbl, 0.5)],
         key=lambda kv: kv[1], reverse=True,
     )
-    if len(active) > ambiguity_max_active:
+    active_sum = sum(p for _, p in active)
+    if active_sum > 2.2:
         return [], True, "over_activation"     # too many strong labels -> unreliable
     if not active:
         return [], True, "below_threshold"     # nothing above threshold

@@ -76,9 +76,15 @@ def test_buenos_se_conservan():
     assert resolve_chunk_labels(GOOD_BAL) == (["Balance","Criticism"], False, None)
     assert resolve_chunk_labels(GOOD_JUNK) == (["Junk"], False, None)
 
-def test_max_3_etiquetas():
+def test_max_3_etiquetas_pero_alta_suma_se_abstiene():
     prof = {"Bug":.99,"Balance":.95,"Criticism":.90,"Junk":.0,"Generic":.0,
-            "Suggestion":.0,"Appreciation":.0,"Performance":.0}  # 3 active
+            "Suggestion":.0,"Appreciation":.0,"Performance":.0}  # 3 active (sum = 2.84)
+    labels, low, reason = resolve_chunk_labels(prof)
+    assert labels == [] and low is True and reason == "over_activation"
+
+def test_max_3_etiquetas_dentro_del_umbral():
+    prof = {"Bug":.80,"Balance":.70,"Criticism":.60,"Junk":.0,"Generic":.0,
+            "Suggestion":.0,"Appreciation":.0,"Performance":.0}  # sum = 2.1
     labels, low, reason = resolve_chunk_labels(prof)
     assert labels == ["Bug","Balance","Criticism"] and low is False and reason is None
 
