@@ -296,11 +296,12 @@ class Database:
                     channel_name: str = "", use_name_as_context: bool = False, user_id: str = ""):
         with self.transaction() as c:
             existing = c.execute(
-                "SELECT active FROM monitored_channels WHERE channel_id=?",
+                "SELECT active, user_id FROM monitored_channels WHERE channel_id=?",
                 (channel_id,)
             ).fetchone()
             if existing:
-                if existing["active"]: return False
+                if existing["active"] and existing["user_id"] == user_id:
+                    return False
                 c.execute(
                     "UPDATE monitored_channels "
                     "SET active=1, game_id=?, channel_name=?, use_name_as_context=?, user_id=? "
