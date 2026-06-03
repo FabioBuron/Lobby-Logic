@@ -293,7 +293,7 @@ class Database:
         }
 
     def add_channel(self, channel_id, guild_id, game_id,
-                    channel_name: str = "", use_name_as_context: bool = False):
+                    channel_name: str = "", use_name_as_context: bool = False, user_id: str = ""):
         with self.transaction() as c:
             existing = c.execute(
                 "SELECT active FROM monitored_channels WHERE channel_id=?",
