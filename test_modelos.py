@@ -29,7 +29,7 @@ try:
         out_bert = model_bert(**inputs_bert)
     
     print(f'✅ mmBERT OK — Logits shape: {out_bert.logits.shape}')
-    if out_bert.logits.shape[1] == 7:
-         print('✅ Categorías (7/7) detectadas correctamente.')
+    if out_bert.logits.shape[1] == 8:
+         print('✅ Categorías (8/8) detectadas correctamente.')
 except Exception as e:
     print(f'❌ Error en mmBERT: {e}')
