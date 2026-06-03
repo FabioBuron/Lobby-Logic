@@ -400,7 +400,7 @@ class Pipeline:
         # FASES 4 + 5 — Caché Qdrant + mmBERT
         chunks = self._classify_chunks(
             chunks,
-            game_id=int(msg.get("game_id", 0)),
+            game_id=int(msg.get("game_id") or 0),
             message_id=message_id,
             full_text=full_text,
         )
@@ -845,7 +845,7 @@ class Pipeline:
         items = []
         for pm in self._batch_buffer:
             source_type = self._detect_source(pm.message)
-            game_id = int(pm.message.get("game_id", 0))
+            game_id = int(pm.message.get("game_id") or 0)
             msg_payload = self._build_convex_message(pm.message, source_type, pm.low_confidence)
             items.append({
                 "source_type": msg_payload["source_type"],
@@ -891,7 +891,7 @@ class Pipeline:
         base = {
             "source_type":     source_type,
             "source_id":       f"{msg.get('type')}:{msg.get('id')}" if source_type == "reddit" else str(msg.get("message_id") or msg.get("id") or ""),
-            "game_id":         int(msg.get("game_id", 0)),
+            "game_id":         int(msg.get("game_id") or 0),
             "text":            raw_text,
             "timestamp":       int(msg.get("timestamp") or 0),
             "fetched_at":      int(msg.get("fetched_at") or 0),
