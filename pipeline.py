@@ -376,6 +376,10 @@ class Pipeline:
             return
 
         source_type = self._detect_source(msg)
+        if source_type == "unknown":
+            logger.warning("Descartando mensaje con tipo de origen desconocido: %s", msg)
+            return
+
         message_id = self._make_message_id(msg, source_type)
         logger.debug("Procesando %s %s", source_type, message_id)
 
@@ -616,14 +620,15 @@ class Pipeline:
         # Primero extraer solo el texto real (después del último separador)
         sep = "\n---MSG_SEP---\n"
         last_sep = full_text.rfind(sep)
-        real_text = full_text[last_sep + len(sep):] if last_sep != -1 else full_text
+        real_offset = (last_sep + len(sep)) if last_sep != -1 else 0
+        real_text = full_text[real_offset:]
         paragraphs = [p.strip() for p in real_text.split("\n\n") if p.strip()]
 
         if not paragraphs:
             paragraphs = [full_text]
 
         all_chunks: list[Chunk] = []
-        search_from = 0  # posición en full_text desde donde buscar el párrafo
+        search_from = real_offset  # posición en full_text desde donde buscar el párrafo
 
         for para in paragraphs:
             para_chunks = self._late_chunking_single(para)
@@ -687,16 +692,22 @@ class Pipeline:
                     "Bug": 0.0, "Balance": 0.0, "Criticism": 0.0, "Suggestion": 0.0,
                     "Appreciation": 0.0, "Performance": 0.0, "Junk": 1.0, "Generic": 0.0
                 }
+                chunk.low_confidence = False
+                chunk.low_confidence_reason = None
                 chunk.cache_hit = True
                 logger.info("Bypass de Junk para arte ASCII/Braille en chunk: '%s...'", chunk.chunk_text[:40])
                 continue
 
-            results = self.qdrant_client.query_points(
-                collection_name=QDRANT_COLLECTION,
-                query=chunk.vector,
-                limit=1,
-                score_threshold=QDRANT_SCORE_THRESHOLD,
-            ).points
+            try:
+                results = self.qdrant_client.query_points(
+                    collection_name=QDRANT_COLLECTION,
+                    query=chunk.vector,
+                    limit=1,
+                    score_threshold=QDRANT_SCORE_THRESHOLD,
+                ).points
+            except Exception as exc:
+                logger.warning("Error consultando Qdrant (tratado como cache miss): %s", exc)
+                results = []
             
             from label_core import cache_hit_acceptable
             if results and cache_hit_acceptable(
@@ -882,8 +893,8 @@ class Pipeline:
             "source_id":       f"{msg.get('type')}:{msg.get('id')}" if source_type == "reddit" else str(msg.get("message_id") or msg.get("id") or ""),
             "game_id":         int(msg.get("game_id", 0)),
             "text":            raw_text,
-            "timestamp":       int(msg.get("timestamp", 0)),
-            "fetched_at":      int(msg.get("fetched_at", 0)),
+            "timestamp":       int(msg.get("timestamp") or 0),
+            "fetched_at":      int(msg.get("fetched_at") or 0),
             "low_confidence":  low_confidence,
             "pipeline_phase":  6,
         }
@@ -947,6 +958,7 @@ class Pipeline:
                 "embedding_method":   c.embedding_method,
                 "low_confidence":     c.low_confidence,
                 "low_confidence_reason": c.low_confidence_reason,
+                "game_id":            game_id,
             })
             for i, c in enumerate(chunks)
         ]

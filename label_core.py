@@ -35,20 +35,21 @@ def resolve_index_map(id2label: dict | None, label_names=LABEL_NAMES) -> list[st
     generic = all(re.fullmatch(r"label[_-]?\d+", str(v).strip().lower()) for v in id2label.values())
     if generic:
         return expected_convex
-    # Map by normalized name
     alias = {
         "bug": "Bug", "balance": "Balance", "criticism": "Criticism", "critic": "Criticism",
         "suggestion": "Suggestion", "appreciation": "Appreciation", "praise": "Appreciation",
         "performance": "Performance", "perf": "Performance", "junk": "Junk", "spam": "Junk",
         "generic": "Generic", "general": "Generic",
     }
-    out = [None] * n
-    for idx, raw in id2label.items():
+    sorted_keys = sorted(id2label.keys(), key=lambda x: int(x))
+    out = []
+    for idx in sorted_keys:
+        raw = id2label[idx]
         key = _norm_re.sub("", str(raw).strip().lower())
         if key not in alias:
             raise ValueError(f"Unrecognized model label in id2label[{idx}]={raw!r}")
-        out[int(idx)] = alias[key]
-    if any(o is None for o in out) or sorted(out) != sorted(expected_convex):
+        out.append(alias[key])
+    if sorted(out) != sorted(expected_convex):
         raise ValueError(f"Model id2label doesn't cover all 8 labels: {out}")
     return out
 
