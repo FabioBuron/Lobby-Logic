@@ -625,7 +625,7 @@ class Pipeline:
         paragraphs = [p.strip() for p in real_text.split("\n\n") if p.strip()]
 
         if not paragraphs:
-            paragraphs = [full_text]
+            paragraphs = [real_text]
 
         all_chunks: list[Chunk] = []
         search_from = real_offset  # posición en full_text desde donde buscar el párrafo
@@ -710,18 +710,25 @@ class Pipeline:
                 results = []
             
             from label_core import cache_hit_acceptable
-            if results and cache_hit_acceptable(
+            payload = results[0].payload or {} if results else {}
+            if results and "confidence_scores" in payload and cache_hit_acceptable(
                 chunk.chunk_text,
-                (results[0].payload or {}).get("chunk_text", ""),
+                payload.get("chunk_text") or "",
                 results[0].score,
                 min_score=CACHE_MIN_SCORE,
                 min_words=CACHE_MIN_WORDS,
                 min_jaccard=CACHE_MIN_JACCARD
             ):
-                # HIT — copiar etiquetas de la caché
-                payload = results[0].payload or {}
-                chunk.labels            = payload.get("labels", [])
-                chunk.confidence_scores = payload.get("confidence_scores", {})
+                # HIT — copiar etiquetas de la caché y normalizar claves a PascalCase (Warning Juez B)
+                from label_core import LABEL_MAP_TO_CONVEX
+                raw_labels = payload.get("labels", [])
+                chunk.labels = [LABEL_MAP_TO_CONVEX.get(l.lower(), l) for l in raw_labels]
+                
+                raw_scores = payload.get("confidence_scores", {})
+                chunk.confidence_scores = {
+                    LABEL_MAP_TO_CONVEX.get(k.lower(), k): v
+                    for k, v in raw_scores.items()
+                }
                 
                 # Cargar campos de baja confianza si están en caché (fallback a cálculo local si no existen)
                 if "low_confidence" in payload:
@@ -729,14 +736,38 @@ class Pipeline:
                     chunk.low_confidence_reason = payload.get("low_confidence_reason")
                 else:
                     from label_core import resolve_chunk_labels
-                    _, low_conf, reason = resolve_chunk_labels(
+                    labels, low_conf, reason = resolve_chunk_labels(
                         chunk.confidence_scores,
                         thresholds=MMBERT_THRESHOLDS,
                         max_labels=MAX_LABELS_PER_CHUNK,
                         ambiguity_max_active=AMBIGUITY_MAX_ACTIVE
                     )
+                    chunk.labels = labels
                     chunk.low_confidence = low_conf
                     chunk.low_confidence_reason = reason
+                    
+                    # Guardar el recálculo de vuelta en Qdrant para evitar recalcular de nuevo en el futuro (Juez B)
+                    try:
+                        self.qdrant_client.upsert(
+                            collection_name=QDRANT_COLLECTION,
+                            points=[PointStruct(
+                                id=results[0].id,
+                                vector=chunk.vector,
+                                payload={
+                                    "chunk_text":        chunk.chunk_text,
+                                    "labels":            chunk.labels,
+                                    "confidence_scores": chunk.confidence_scores,
+                                    "low_confidence":    chunk.low_confidence,
+                                    "low_confidence_reason": chunk.low_confidence_reason,
+                                    "message_id":        payload.get("message_id") or message_id,
+                                    "game_id":           payload.get("game_id") or game_id,
+                                    "embedding_method":  payload.get("embedding_method") or chunk.embedding_method,
+                                },
+                            )],
+                        )
+                        logger.info("Backfill de campos de confianza en Qdrant OK para chunk legacy: '%s...'", chunk.chunk_text[:40])
+                    except Exception as exc:
+                        logger.warning("Fallo al escribir backfill en Qdrant para chunk legacy: %s", exc)
                     
                 chunk.cache_hit         = True
                 logger.debug("Qdrant HIT para chunk: '%s...'", chunk.chunk_text[:40])
@@ -766,6 +797,10 @@ class Pipeline:
                     p.strip() for p in context_prefix.split("---MSG_SEP---")
                     if p.strip()
                 ])
+                # Evitar truncar el chunk actual cortando el contexto por la izquierda si es muy largo (Warning C)
+                context_words = context_clean.split()
+                if len(context_words) > 250:
+                    context_clean = "... " + " ".join(context_words[-250:])
                 miss_texts.append(f"{context_clean} {c.chunk_text}")
             else:
                 miss_texts.append(c.chunk_text)
@@ -780,9 +815,9 @@ class Pipeline:
         )
 
         with torch.no_grad():
-            logits = self.mmbert_model(**encoded).logits # (n_miss, 7)
+            logits = self.mmbert_model(**encoded).logits # (n_miss, 8)
 
-        probs = torch.sigmoid(logits).tolist()  # (n_miss, 7)
+        probs = torch.sigmoid(logits).tolist()  # (n_miss, 8)
 
         from label_core import resolve_chunk_labels
         for idx_in_miss, chunk_idx in enumerate(miss_indices):
@@ -862,11 +897,17 @@ class Pipeline:
             try:
                 result = self._send_to_convex(items)
                 logger.info("Convex batch OK (%d mensajes)", len(items))
-
                 self._batch_buffer.clear()
+            except httpx.HTTPStatusError as exc:
+                logger.error("Error HTTP enviando a Convex (%d mensajes): %s", len(items), exc)
+                # Si es un error del cliente (4xx, excepto 429), limpiar buffer ya que es un error de validación/datos permanente
+                if 400 <= exc.response.status_code < 500 and exc.response.status_code != 429:
+                    logger.error("Error permanente 4xx detectado. Descartando lote para evitar bloqueo indefinido de la ingesta.")
+                    self._batch_buffer.clear()
+                # De lo contrario (5xx o 429), no limpiar para poder reintentar
             except Exception as exc:
-                logger.error("Error enviando a Convex (%d mensajes NO enviados): %s", len(items), exc,)
-                # No limpiar buffer: se reintentará.
+                logger.error("Error inesperado enviando a Convex (%d mensajes NO enviados): %s", len(items), exc)
+                # No limpiar para reintentar (por ejemplo, fallos de red o de conexión)
         else:
             logger.critical("CONVEX_SITE_URL vacio: no se puede enviar a Convex")
             # Modo dry-run: loguear resumen sin enviar
@@ -991,27 +1032,7 @@ class Pipeline:
                 response=resp,
             )
         return resp.json()
-    def _convex_mutation(self, path: str, args: dict) -> dict:
-        """
-        Llama a una Mutation de Convex vía HTTP API.
-        path: nombre de la función, ej. "messages:insertBatch"
-        """
-        url = f"{CONVEX_URL.rstrip('/')}/api/mutation"
-        payload = {"path": path, "args": args}
-        resp = self.http_client.post(url, json=payload)
-        if not resp.is_success:
-            # Intentar extraer mensaje de error del body JSON de Convex
-            try:
-                error_body = resp.json()
-                error_msg = error_body.get("message") or error_body.get("error") or resp.text
-            except Exception:
-                error_msg = resp.text[:500]
-            raise httpx.HTTPStatusError(
-                f"Convex {resp.status_code}: {error_msg}",
-                request=resp.request,
-                response=resp,
-            )
-        return resp.json()
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
