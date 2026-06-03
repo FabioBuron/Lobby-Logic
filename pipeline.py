@@ -105,18 +105,23 @@ CONVEX_SITE_URL         = os.getenv("CONVEX_SITE_URL", "")
 BATCH_SIZE              = int(os.getenv("BATCH_SIZE", "5"))
 LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.46"))
 MAX_LABELS_PER_CHUNK = int(os.getenv("MAX_LABELS_PER_CHUNK", "3"))
+AMBIGUITY_MAX_ACTIVE = int(os.getenv("AMBIGUITY_MAX_ACTIVE", "3"))
+
+CACHE_MIN_SCORE     = float(os.getenv("CACHE_MIN_SCORE", "0.97"))
+CACHE_MIN_WORDS     = int(os.getenv("CACHE_MIN_WORDS", "4"))
+CACHE_MIN_JACCARD   = float(os.getenv("CACHE_MIN_JACCARD", "0.8"))
 
 # Umbrales por etiqueta optimizados en validación (F1 máximo por clase)
 # Reemplaza el umbral global 0.5 — cada etiqueta tiene su distribución propia
 MMBERT_THRESHOLDS: dict[str, float] = {
-    "bug": float(os.getenv("THRESHOLD_BUG",          "0.77")),
-    "balance": float(os.getenv("THRESHOLD_BALANCE",       "0.61")),
-    "criticism": float(os.getenv("THRESHOLD_CRITICISM",     "0.47")),
-    "suggestion": float(os.getenv("THRESHOLD_SUGGESTION",    "0.54")),
-    "appreciation": float(os.getenv("THRESHOLD_APPRECIATION",  "0.78")),
-    "performance": float(os.getenv("THRESHOLD_PERFORMANCE",   "0.76")),
-    "junk": float(os.getenv("THRESHOLD_JUNK",          "0.68")),
-    "generic":    float(os.getenv("THRESHOLD_GENERIC",   "0.65")),
+    "Bug": float(os.getenv("THRESHOLD_BUG",          "0.77")),
+    "Balance": float(os.getenv("THRESHOLD_BALANCE",       "0.61")),
+    "Criticism": float(os.getenv("THRESHOLD_CRITICISM",     "0.47")),
+    "Suggestion": float(os.getenv("THRESHOLD_SUGGESTION",    "0.54")),
+    "Appreciation": float(os.getenv("THRESHOLD_APPRECIATION",  "0.78")),
+    "Performance": float(os.getenv("THRESHOLD_PERFORMANCE",   "0.76")),
+    "Junk": float(os.getenv("THRESHOLD_JUNK",          "0.68")),
+    "Generic":    float(os.getenv("THRESHOLD_GENERIC",   "0.65")),
 }
 
 LABEL_NAMES = ["bug", "balance", "criticism", "suggestion", "appreciation", "performance", "junk", "generic"]
@@ -185,6 +190,8 @@ class Chunk:
     labels: list[str] = field(default_factory=list)
     confidence_scores: dict[str, float] = field(default_factory=dict)
     cache_hit: bool = False
+    low_confidence: bool | None = None
+    low_confidence_reason: str | None = None
 
 
 @dataclass
@@ -300,6 +307,14 @@ class Pipeline:
         self.mmbert_tokenizer = AutoTokenizer.from_pretrained(MMBERT_PATH)
         self.mmbert_model = AutoModelForSequenceClassification.from_pretrained(MMBERT_PATH)
         self.mmbert_model.eval()
+        
+        # Alineación de etiquetas
+        from label_core import resolve_index_map
+        id2label = getattr(self.mmbert_model.config, "id2label", None)
+        self.idx_to_convex = resolve_index_map(id2label)         # orden REAL del modelo
+        if self.mmbert_model.config.num_labels != len(self.idx_to_convex):
+            raise RuntimeError("num_labels del modelo no coincide con las etiquetas esperadas")
+        logger.info("Orden de etiquetas mmBERT: %s", self.idx_to_convex)
         # Cuantización dinámica int8 — reduce el modelo 4x y latencia ~2x en CPU
         # con pérdida típica <1% F1. Si notas degradación, comentar este bloque.
         #try:
@@ -386,12 +401,8 @@ class Pipeline:
             full_text=full_text,
         )
 
-        # Calcular low_confidence: ningún chunk supera el umbral de confianza máximo
-        max_conf = max(
-            (max(c.confidence_scores.values()) for c in chunks if c.confidence_scores),
-            default=0.0,
-        )
-        low_confidence = max_conf < LOW_CONFIDENCE_THRESHOLD
+        # Calcular low_confidence a nivel de mensaje: OR de sus chunks
+        low_confidence = any(c.low_confidence for c in chunks)
 
         processed = ProcessedMessage(
             message=msg,
@@ -686,11 +697,36 @@ class Pipeline:
                 limit=1,
                 score_threshold=QDRANT_SCORE_THRESHOLD,
             ).points
-            if results:
+            
+            from label_core import cache_hit_acceptable
+            if results and cache_hit_acceptable(
+                chunk.chunk_text,
+                (results[0].payload or {}).get("chunk_text", ""),
+                results[0].score,
+                min_score=CACHE_MIN_SCORE,
+                min_words=CACHE_MIN_WORDS,
+                min_jaccard=CACHE_MIN_JACCARD
+            ):
                 # HIT — copiar etiquetas de la caché
                 payload = results[0].payload or {}
                 chunk.labels            = payload.get("labels", [])
                 chunk.confidence_scores = payload.get("confidence_scores", {})
+                
+                # Cargar campos de baja confianza si están en caché (fallback a cálculo local si no existen)
+                if "low_confidence" in payload:
+                    chunk.low_confidence = payload["low_confidence"]
+                    chunk.low_confidence_reason = payload.get("low_confidence_reason")
+                else:
+                    from label_core import resolve_chunk_labels
+                    _, low_conf, reason = resolve_chunk_labels(
+                        chunk.confidence_scores,
+                        thresholds=MMBERT_THRESHOLDS,
+                        max_labels=MAX_LABELS_PER_CHUNK,
+                        ambiguity_max_active=AMBIGUITY_MAX_ACTIVE
+                    )
+                    chunk.low_confidence = low_conf
+                    chunk.low_confidence_reason = reason
+                    
                 chunk.cache_hit         = True
                 logger.debug("Qdrant HIT para chunk: '%s...'", chunk.chunk_text[:40])
             else:
@@ -737,25 +773,27 @@ class Pipeline:
 
         probs = torch.sigmoid(logits).tolist()  # (n_miss, 7)
 
+        from label_core import resolve_chunk_labels
         for idx_in_miss, chunk_idx in enumerate(miss_indices):
             chunk = chunks[chunk_idx]
             prob_row = probs[idx_in_miss]
 
             confidence_scores = {
-                LABEL_MAP_TO_CONVEX[label]: round(prob_row[j], 4)
-                for j, label in enumerate(LABEL_NAMES)
+                self.idx_to_convex[j]: round(prob_row[j], 4)
+                for j in range(len(prob_row))
             }
-            active_labels = sorted(
-                [
-                    (LABEL_MAP_TO_CONVEX[label], prob_row[j]) for j, label in enumerate(LABEL_NAMES)
-                    if prob_row[j] >= MMBERT_THRESHOLDS[label]
-                ],
-                key=lambda x: x[1], reverse=True
+            
+            labels, low_conf, reason = resolve_chunk_labels(
+                confidence_scores,
+                thresholds=MMBERT_THRESHOLDS,
+                max_labels=MAX_LABELS_PER_CHUNK,
+                ambiguity_max_active=AMBIGUITY_MAX_ACTIVE
             )
-            active_labels = [label for label, _ in active_labels[:MAX_LABELS_PER_CHUNK]]
 
-            chunk.labels            = active_labels
+            chunk.labels            = labels
             chunk.confidence_scores = confidence_scores
+            chunk.low_confidence    = low_conf
+            chunk.low_confidence_reason = reason
 
             # Upsert en Qdrant para futuros cache hits
             try:
@@ -768,6 +806,8 @@ class Pipeline:
                             "chunk_text":        chunk.chunk_text,
                             "labels":            chunk.labels,
                             "confidence_scores": chunk.confidence_scores,
+                            "low_confidence":    chunk.low_confidence,
+                            "low_confidence_reason": chunk.low_confidence_reason,
                             "message_id":        message_id,
                             "game_id":           game_id,
                             "embedding_method":  chunk.embedding_method,
@@ -897,7 +937,7 @@ class Pipeline:
         game_id para el índice by_game_label y el vectorIndex filtrado.
         """
         return [
-            {
+            _drop_none({
                 "chunk_index":        i,
                 "chunk_text":         c.chunk_text,
                 "embedding":          c.vector,          # 768 floats
@@ -905,7 +945,9 @@ class Pipeline:
                 "confidence_scores":  c.confidence_scores,
                 "cache_hit":          c.cache_hit,
                 "embedding_method":   c.embedding_method,
-            }
+                "low_confidence":     c.low_confidence,
+                "low_confidence_reason": c.low_confidence_reason,
+            })
             for i, c in enumerate(chunks)
         ]
 
